@@ -7,7 +7,7 @@
 # <name>` form: scripts/image-versions reads the published image's tags
 # off them, and supervisor-release.yml rewrites the supervisor line with
 # a regex that matches only that form.
-FROM ghcr.io/ampbase-io/supervisor:v0.19.0@sha256:9e6dae192fd30018970993616b00f19001349f30304c1bbd10ecc3f1c6a2f134 AS supervisor
+FROM ghcr.io/ampbase-io/supervisor:v0.20.0@sha256:14162d51ccd9de3a74870eb0f8433e0a341c67be7290cb400b584c55273391c6 AS supervisor
 
 # The -distroless-static variant, whose /usr/local/bin/vector is statically
 # linked and so runs on distroless/static with no libc beneath it. ghcr.io
