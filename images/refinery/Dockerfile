@@ -7,7 +7,7 @@
 # <name>` form: scripts/image-versions reads the published image's tags
 # off them, and supervisor-release.yml rewrites the supervisor line with
 # a regex that matches only that form.
-FROM ghcr.io/ampbase-io/supervisor:v0.21.1@sha256:0aa93f81c145fd57e16be3a242a5d437dc690b8a1d67916b93b839a4b6a90048 AS supervisor
+FROM ghcr.io/ampbase-io/supervisor:v0.22.0@sha256:db1f6363d04ef7029d13852edd9e5378b9d7a9f051e297d3549d64c374ebea8e AS supervisor
 
 # Docker Hub, as the collector image uses. Public ECR serves the same
 # index digest but answers the publish job's concurrent two-platform
