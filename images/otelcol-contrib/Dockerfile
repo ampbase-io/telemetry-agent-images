@@ -7,7 +7,7 @@
 # <name>` form: scripts/image-versions reads the published image's tags
 # off them, and supervisor-release.yml rewrites the supervisor line with
 # a regex that matches only that form.
-FROM ghcr.io/ampbase-io/supervisor:v0.22.0@sha256:db1f6363d04ef7029d13852edd9e5378b9d7a9f051e297d3549d64c374ebea8e AS supervisor
+FROM ghcr.io/ampbase-io/supervisor:v0.23.0@sha256:b87fe616f05bd951715172fff2383007fc41f22c96b170b53037f9299f8a3540 AS supervisor
 
 FROM otel/opentelemetry-collector-contrib:0.162.0@sha256:39923a8e431bd1f57be82411999d389fcfe40857492e4365456d97a4c1f74be6 AS agent
 
