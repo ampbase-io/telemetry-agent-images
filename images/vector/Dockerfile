@@ -17,7 +17,7 @@ FROM ghcr.io/vectordotdev/vector:0.59.0-distroless-static@sha256:2138c72ef15477d
 
 # Writable directories for UID 10001. Runs on the build platform: it only
 # creates empty directories, so it needs no emulation for the other arch.
-FROM --platform=$BUILDPLATFORM alpine:3.22@sha256:5291449c3df73caf6ed85e649dec1b9e818b39a5d8c871e97afc13e9cd5e8fa8 AS dirs
+FROM --platform=$BUILDPLATFORM alpine:3.25@sha256:deacde40308b959536d03736c06b3d40e090189155a25fe244ec5c606cf9dc2e AS dirs
 RUN mkdir /empty
 
 FROM gcr.io/distroless/static-debian12:latest@sha256:d75cdd72874d4790092fcb1b058493ecf6bb5bf2b2b897045b00ff01d91843f2
