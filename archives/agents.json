@@ -2,16 +2,19 @@
   "otelcol-contrib": {
     "agent_type": "otelcol",
     "binary_path": "/usr/bin/otelcol",
+    "components": "listed",
     "probe": ["components"],
     "probe_format": "yaml"
   },
   "refinery": {
     "agent_type": "refinery",
-    "binary_path": "/usr/local/bin/refinery"
+    "binary_path": "/usr/local/bin/refinery",
+    "components": "not_applicable"
   },
   "vector": {
     "agent_type": "vector",
     "binary_path": "/usr/local/bin/vector",
+    "components": "listed",
     "probe": ["list", "--format", "json"],
     "probe_format": "json"
   }

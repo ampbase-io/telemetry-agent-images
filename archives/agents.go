@@ -25,22 +25,42 @@ type agent struct {
 	// BinaryPath is where the image keeps the binary. Its base name is the
 	// executable's name in the archive.
 	BinaryPath string `json:"binary_path"`
-	// Probe is what the supervisor's adapter runs to list the binary's
-	// components. Empty for an agent type with none to list (Refinery).
+	// Components is the index's components.status: listed, or not_applicable
+	// for an agent type with no build-time components. It is written out, not
+	// inferred from a missing probe, so that an agent added without one fails.
+	Components string `json:"components"`
+	// Probe is what the supervisor's adapter runs to list them.
 	Probe       []string `json:"probe"`
 	ProbeFormat string   `json:"probe_format"`
 }
 
 func (a agent) executable() string { return path.Base(a.BinaryPath) }
 
-func lookupAgent(image string) (agent, error) {
+func (a agent) validate() error {
+	hasProbe := len(a.Probe) > 0 && a.ProbeFormat != ""
+	switch {
+	case a.Components == componentsListed && hasProbe:
+	case a.Components == componentsNotApplicable && len(a.Probe) == 0 && a.ProbeFormat == "":
+	default:
+		return fmt.Errorf("components is %q with probe %q (%q): want %s with both, or %s with neither",
+			a.Components, a.Probe, a.ProbeFormat, componentsListed, componentsNotApplicable)
+	}
+	return nil
+}
+
+func lookupAgent(image string) (agent, error) { return lookupAgentIn(agentsJSON, image) }
+
+func lookupAgentIn(table []byte, image string) (agent, error) {
 	var agents map[string]agent
-	if err := json.Unmarshal(agentsJSON, &agents); err != nil {
+	if err := json.Unmarshal(table, &agents); err != nil {
 		return agent{}, fmt.Errorf("agents.json: %w", err)
 	}
 	a, ok := agents[image]
 	if !ok {
 		return agent{}, fmt.Errorf("no archive is cut from image %q", image)
+	}
+	if err := a.validate(); err != nil {
+		return agent{}, fmt.Errorf("agents.json: %s: %w", image, err)
 	}
 	return a, nil
 }

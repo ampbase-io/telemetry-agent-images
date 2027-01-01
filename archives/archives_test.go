@@ -188,6 +188,28 @@ func TestIndex(t *testing.T) {
 	}
 }
 
+func TestAgentsSayWhetherTheyListComponents(t *testing.T) {
+	for _, image := range []string{"otelcol-contrib", "refinery", "vector"} {
+		if _, err := lookupAgent(image); err != nil {
+			t.Error(err)
+		}
+	}
+	for body, ok := range map[string]bool{
+		`{}`:                                    false,
+		`{"components":"listed"}`:               false,
+		`{"components":"unknown"}`:              false,
+		`{"components":"not_applicable"}`:       true,
+		`{"probe":["x"],"probe_format":"json"}`: false,
+		`{"components":"listed","probe":["x"]}`: false,
+		`{"components":"listed","probe":["x"],"probe_format":"json"}`:         true,
+		`{"components":"not_applicable","probe":["x"],"probe_format":"json"}`: false,
+	} {
+		if _, err := lookupAgentIn([]byte(`{"a":`+body+`}`), "a"); (err == nil) != ok {
+			t.Errorf("%s: err = %v", body, err)
+		}
+	}
+}
+
 func TestIndexNeedsAWholeComponentList(t *testing.T) {
 	dir := t.TempDir()
 	writeRelease(t, dir, "vector")

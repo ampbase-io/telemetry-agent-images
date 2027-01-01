@@ -166,8 +166,8 @@ is `{agent}_{version}_{os}_{arch}` and `{agent}` is the image's name:
 | `sha256/{list sha256}/{file}.components.yaml` (collector), `.components.json` (Vector) | its component list |
 
 Nothing under `sha256/` is ever overwritten. An index is replaced only when
-the same version is published with other binaries or a corrected component
-list; the objects it named before stay where they were. The index is uploaded last, once everything it
+the same version is published with other binaries, a corrected component
+list, or archives packed by another Go release; the objects it named before stay where they were. The index is uploaded last, once everything it
 names has been read back and verified.
 
 ### The index
@@ -250,6 +250,14 @@ cosign verify-blob otelcol-contrib_0.162.0_linux_amd64.tar.gz \
 Add `--trusted-root <file>` to do it with no network; `cosign trusted-root
 create --with-default-services --out <file>` writes that file.
 
+### When a run fails
+
+Each agent is signed and uploaded on its own, so one agent's failure does
+not hold back the others, and a re-run finishes what is missing. One gap is
+known: if publishing an image fails after the push and before its index is
+signed, a re-run takes the image as published and never signs that index.
+Its platform manifests and its archives are still signed.
+
 ### The mirror's credentials
 
 `build.yml` uploads when these two secrets are set in the GitHub
@@ -262,6 +270,13 @@ warns.
 |---|---|
 | `TIGRIS_AGENT_ARCHIVES_ACCESS_KEY` | a Tigris access key id |
 | `TIGRIS_AGENT_ARCHIVES_SECRET_KEY` | its secret |
+
+Set it up in this order, because GitHub creates an environment with no
+protection the first time a workflow names one:
+
+1. Create `agent-archives`, or open it if a run already has.
+2. Restrict its deployment branches to `main`.
+3. Only then add the two secrets.
 
 The key needs `s3:PutObject` on
 `arn:aws:s3:::ampbase-supervisor-releases/agents/*` and nothing else. That
@@ -283,8 +298,9 @@ Each image is a directory under `images/` holding:
   `smoke/remote-config/` directory instead, each `<key>.yaml` in it
   delivered under that config-map key (Refinery's).
 
-To publish archives for it too, add it to `archives/agents.json`, with the
-command the supervisor's adapter runs to list components if it has one. Its
+To publish archives for it too, add it to `archives/agents.json`, with
+`components` set to `listed` and the command the supervisor's adapter runs
+to list them, or to `not_applicable` if it has no build-time ones. Its
 binary must run on its own, with no library from the image.
 
 To run the smoke test locally (Linux only: the container reaches the

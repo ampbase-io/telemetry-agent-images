@@ -9,7 +9,8 @@
 # free, so nothing on the mirror is overwritten: a bundle already there signs
 # the same archive and stays. Everything is then read back from BASE_URL and
 # checked as a host would, and only after that does the index name it. The
-# index is the one object that is replaced, when a version's binaries change.
+# index is the one object that is replaced, when a version's archives or
+# component lists change.
 set -euo pipefail
 
 here=$(dirname "$0")

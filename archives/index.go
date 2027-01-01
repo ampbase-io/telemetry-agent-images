@@ -13,8 +13,8 @@ import (
 )
 
 // index is the published record of one agent release. It holds no time and no
-// run id: the same binaries give the same index, which is how the workflow
-// sees that a release is already on the mirror.
+// run id: the same archives and component lists give the same index, which is
+// how the workflow sees that a release is already on the mirror.
 type index struct {
 	SchemaVersion int             `json:"schema_version"`
 	BuildID       string          `json:"build_id"`
@@ -83,9 +83,9 @@ func buildIndex(image, version, dir, baseURL string) (index, error) {
 			ArchiveSize:   c.archiveSize,
 			ArchiveURL:    at + ".tar.gz",
 			BundleURL:     at + ".tar.gz.sigstore.json",
-			Components:    components{Status: componentsNotApplicable},
+			Components:    components{Status: a.Components},
 		}
-		if len(a.Probe) > 0 {
+		if a.Components == componentsListed {
 			file := name + ".components." + a.ProbeFormat
 			sum, err := checkList(filepath.Join(dir, file), a.ProbeFormat)
 			if err != nil {

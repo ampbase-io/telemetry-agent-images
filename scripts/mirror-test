@@ -49,6 +49,16 @@ echo >> "$tmp/again/a.tar.gz.sigstore.json"
 [ "$(grep -c '^kept ' "$tmp/out")" = 3 ]
 curl -fsS "$at.sigstore.json" | cmp - "$fixture.sigstore.json"
 
+echo "--- a corrected list for the same archive is uploaded beside the old one"
+cp -R "$tmp/release" "$tmp/corrected"
+echo '{"sources":["file","exec"]}' > "$tmp/corrected/a.components.json"
+new_sha=$(sha256sum "$tmp/corrected/a.components.json" | cut -d' ' -f1)
+sed "s/$list_sha/$new_sha/" "$tmp/release/index.json" > "$tmp/corrected/index.json"
+"$here/mirror-archives" "$tmp/corrected" "$root"
+curl -fsS "$BASE_URL/agents/a/1/index.json" | cmp - "$tmp/corrected/index.json"
+curl -fsS "$BASE_URL/agents/sha256/$new_sha/a.components.json" | cmp - "$tmp/corrected/a.components.json"
+curl -fsS "$BASE_URL/agents/sha256/$list_sha/a.components.json" | cmp - "$tmp/release/a.components.json"
+
 echo "--- control: other bytes under a taken key are refused, and do not land"
 cp -R "$tmp/release" "$tmp/other"
 echo tampered >> "$tmp/other/a.tar.gz"
