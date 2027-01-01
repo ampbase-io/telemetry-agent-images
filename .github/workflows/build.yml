@@ -25,6 +25,10 @@ permissions:
   contents: read
 
 env:
+  # Who signs the archives and the platform manifests: this workflow on main,
+  # whichever event started it. A supervisor compares both strings whole.
+  IDENTITY: https://github.com/ampbase-io/telemetry-agent-images/.github/workflows/build.yml@refs/heads/main
+  ISSUER: https://token.actions.githubusercontent.com
   # Where the mirror's bucket is served.
   BASE_URL: https://ampbase.io/releases
 
@@ -196,7 +200,7 @@ jobs:
             AGENT_VERSION=${{ steps.versions.outputs.agent_version }}
             SUPERVISOR_VERSION=${{ steps.versions.outputs.supervisor_version }}
       - uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
-        if: steps.gate.outputs.publish == 'true'
+        if: steps.gate.outputs.tree != ''
       - name: Sign
         if: steps.gate.outputs.publish == 'true'
         env:
@@ -208,6 +212,16 @@ jobs:
           subject-name: ${{ env.REPOSITORY }}
           subject-digest: ${{ steps.build.outputs.digest }}
           push-to-registry: true
+      # Not conditional on this run having published: it signs only what is
+      # unsigned, so a run on main's head also finishes the job for an image
+      # published before, or by a run that failed here. The gate sets `tree`
+      # only on main's head.
+      - name: Sign each platform
+        if: steps.gate.outputs.tree != '' && contains(fromJSON(needs.images.outputs.archived), matrix.image)
+        env:
+          TAG: ${{ steps.versions.outputs.agent_version }}-ampbase${{ steps.versions.outputs.supervisor_version }}
+        run: scripts/sign-platforms "$REPOSITORY" "$TAG"
+
   # Cuts the archives and checks them, signing nothing and uploading nothing.
   # On main's head they come from the published image; anywhere else from a
   # local build, which is how a pull request runs every check but the ones on
