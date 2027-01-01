@@ -49,6 +49,7 @@ case "$method ${path#repos/o/r/}" in
     remote rev-parse "refs/heads/${f[ref]}" >> "$STATE/runs" ;;
   'GET actions/workflows/build.yml/runs?'*)
     grep -qx "${path##*head_sha=}" "$STATE/runs" || { say '{"workflow_runs":[]}'; exit; }
+    if [ "$CASE" = loose ] && [ ! -e "$STATE/moved" ]; then touch "$STATE/moved"; move_main other other x; fi
     conclusion=success; [ "$CASE" != red ] || conclusion=failure
     say "{\"workflow_runs\":[{\"html_url\":\"u\",\"status\":\"completed\",\"conclusion\":\"$conclusion\"}]}" ;;
   'PUT pulls/7/merge')
@@ -125,7 +126,15 @@ run ok v0.2.0
 ends_bumped
 check "one test run" [ "$(wc -l < "$STATE/runs")" = 1 ]
 
-# Main moves while the tests run and stops the merge: tested again on top.
+# Main moves while the tests run, and GitHub would merge all the same: the
+# bump is tested again on top, and merged once.
+run loose v0.2.0
+ends_bumped
+check "two test runs" [ "$(sort -u "$STATE/runs" | wc -l)" = 2 ]
+check "one merge" [ "$(merges)" = 1 ]
+check "the other change is kept" remote cat-file -e main:other
+
+# Main moves just before the merge, and GitHub refuses it.
 run moved v0.2.0
 ends_bumped
 check "two test runs" [ "$(sort -u "$STATE/runs" | wc -l)" = 2 ]
