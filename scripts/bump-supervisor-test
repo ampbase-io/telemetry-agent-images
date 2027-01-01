@@ -1,0 +1,172 @@
+#!/usr/bin/env bash
+# Usage: scripts/bump-supervisor-test
+#
+# Runs scripts/bump-supervisor against a bare repository that refuses a push
+# to main, as the real one does, and a stand-in for `gh` that merges in it.
+set -euo pipefail
+
+here=$(cd "$(dirname "$0")" && pwd)
+root=$(mktemp -d)
+trap 'rm -rf "$root"' EXIT
+mkdir "$root/bin"
+export GIT_CONFIG_GLOBAL="$root/gitconfig"
+git config --global user.name test
+git config --global user.email test@example.com
+git config --global init.defaultBranch main
+git config --global advice.detachedHead false
+
+# The stand-in. State is files in $STATE: runs, pr (the open pull request),
+# log. The scenario is $CASE.
+cat > "$root/bin/gh" <<'GH'
+#!/usr/bin/env bash
+set -euo pipefail
+method=GET; jq=.; path=''; declare -A f
+while [ $# -gt 0 ]; do
+  case "$1" in
+    api) ;;
+    -X) method="$2"; shift ;;
+    --jq) jq="$2"; shift ;;
+    -f) f["${2%%=*}"]="${2#*=}"; shift ;;
+    *) path="$1" ;;
+  esac
+  shift
+done
+say() { jq -r "$jq" <<<"$1"; }
+fail() { echo "gh: $1" >&2; exit 1; }
+remote() { git --git-dir="$REMOTE" "$@"; }
+move_main() { # somebody else's merge: $1 is the message, $2 the file, $3 its text
+  local w; w=$(mktemp -d); git clone -q "$REMOTE" "$w"
+  (cd "$w"; mkdir -p "$(dirname "$2")"; printf '%s' "$3" > "$2"; git add -A; git commit -qm "$1"; ALLOW=1 git push -q origin main)
+}
+echo "$method ${path%%\?*}" >> "$STATE/log"
+case "$method ${path#repos/o/r/}" in
+  'GET pulls?'*) if [ -e "$STATE/pr" ]; then say '[{"number":7}]'; else say '[]'; fi ;;
+  'POST pulls')
+    [ "$CASE" != forbidden ] || fail 'GitHub Actions is not permitted to create or approve pull requests (HTTP 403)'
+    touch "$STATE/pr"; say '{"number":7}' ;;
+  'PATCH pulls/7') say '{"number":7}' ;;
+  'POST actions/workflows/build.yml/dispatches')
+    remote rev-parse "refs/heads/${f[ref]}" >> "$STATE/runs" ;;
+  'GET actions/workflows/build.yml/runs?'*)
+    grep -qx "${path##*head_sha=}" "$STATE/runs" || { say '{"workflow_runs":[]}'; exit; }
+    conclusion=success; [ "$CASE" != red ] || conclusion=failure
+    say "{\"workflow_runs\":[{\"html_url\":\"u\",\"status\":\"completed\",\"conclusion\":\"$conclusion\"}]}" ;;
+  'PUT pulls/7/merge')
+    tries=$(grep -c '^PUT' "$STATE/log")
+    if [ "$CASE" = moved ] && [ "$tries" = 1 ]; then move_main other other x; fi
+    if [ "$CASE" = moved ] && [ "$tries" -le 3 ]; then fail 'Required status check is expected (HTTP 405)'; fi
+    if [ "$CASE" = renovate ]; then
+      if [ "$tries" = 1 ]; then move_main renovate images/a/Dockerfile "$(remote show "${f[sha]}:images/a/Dockerfile")"$'\n'; fi
+      fail 'Pull Request is not mergeable (HTTP 405)'
+    fi
+    [ "$(remote rev-parse refs/heads/supervisor-release)" = "${f[sha]}" ] || fail 'Head branch was modified (HTTP 409)'
+    w=$(mktemp -d); git clone -q "$REMOTE" "$w"; cd "$w"
+    git merge -q --squash "${f[sha]}" >/dev/null; git commit -qm "${f[commit_title]}"; ALLOW=1 git push -q origin main
+    rm "$STATE/pr"
+    [ "$CASE" != lost ] || fail 'connection reset'
+    say "{\"sha\":\"$(git rev-parse HEAD)\"}" ;;
+  *) fail "unexpected $method $path" ;;
+esac
+GH
+chmod +x "$root/bin/gh"
+export PATH="$root/bin:$PATH"
+
+old=ghcr.io/ampbase-io/supervisor:v0.1.0@sha256:old
+# run <case> <version> [setup command]: leaves $status, $out and $sha behind.
+run() {
+  local dir="$root/$1-$2"
+  export CASE="$1" STATE="$dir/state" REMOTE="$dir/remote.git"
+  mkdir -p "$STATE"
+  touch "$STATE/log" "$STATE/runs"
+  git init -q --bare "$REMOTE"
+  git clone -q "$REMOTE" "$dir/seed" 2>/dev/null
+  (
+    cd "$dir/seed"
+    mkdir -p images/a scripts
+    printf 'FROM %s AS supervisor\n' "$old" > images/a/Dockerfile
+    git add -A
+    git commit -qm seed
+    git push -q origin main
+  )
+  # shellcheck disable=SC2016 # for the hook to expand
+  printf '%s\n' '#!/bin/sh' 'while read -r _ _ ref; do' \
+    '  [ "$ref" != refs/heads/main ] || [ -n "$ALLOW" ] || { echo "main: pull request required" >&2; exit 1; }' \
+    'done' > "$REMOTE/hooks/pre-receive"
+  chmod +x "$REMOTE/hooks/pre-receive"
+  if [ -n "${3:-}" ]; then (cd "$dir/seed"; eval "$3"); fi
+  git clone -q "$REMOTE" "$dir/work"
+  status=0
+  out=$(cd "$dir/work" && VERSION="$2" DIGEST=sha256:new GITHUB_REPOSITORY=o/r POLL_SECONDS=0 \
+    GITHUB_OUTPUT="$STATE/output" "$here/bump-supervisor" 2>&1) || status=$?
+  sha=$(sed -n 's/^sha=//p' "$STATE/output" 2>/dev/null || true)
+}
+remote() { git --git-dir="$REMOTE" "$@"; }
+check() {
+  if ! "${@:2}"; then
+    printf 'FAIL %s: %s\n  %s\n%s\n' "$CASE" "$1" "${*:2}" "$out" >&2
+    exit 1
+  fi
+}
+ends_bumped() { # the output names main's head, which holds the new pin, and no branch is left
+  check "exit status" [ "$status" = 0 ]
+  check "sha is main's head" [ "$sha" = "$(remote rev-parse main)" ]
+  check "the pin moved" [ "$(remote show main:images/a/Dockerfile)" = "FROM ghcr.io/ampbase-io/supervisor:v0.2.0@sha256:new AS supervisor" ]
+  check "no branch is left" [ "$(remote branch --list | wc -l)" = 1 ]
+}
+ends_untouched() { # a red run, nothing to build, and main as it was
+  check "exit status" [ "$status" != 0 ]
+  check "no sha" [ -z "$sha" ]
+  check "main is unchanged" [ "$(remote log --format=%s main)" = seed ]
+  check "no branch is left" [ "$(remote branch --list | wc -l)" = 1 ]
+}
+merges() { grep -c '^PUT' "$STATE/log" || true; }
+
+run ok v0.2.0
+ends_bumped
+check "one test run" [ "$(wc -l < "$STATE/runs")" = 1 ]
+
+# Main moves while the tests run and stops the merge: tested again on top.
+run moved v0.2.0
+ends_bumped
+check "two test runs" [ "$(sort -u "$STATE/runs" | wc -l)" = 2 ]
+check "the other change is kept" remote cat-file -e main:other
+
+# The merge happens and its answer is lost.
+run lost v0.2.0
+ends_bumped
+check "merged once" [ "$(remote log --format=%s main | grep -c 'images: supervisor')" = 1 ]
+
+# Renovate's own pull request for the same version gets there first.
+run renovate v0.2.0
+ends_bumped
+
+run red v0.2.0
+ends_untouched
+check "never merged" [ "$(merges)" = 0 ]
+
+run forbidden v0.2.0
+ends_untouched
+check "names the setting" grep -q 'Allow GitHub Actions to create' <<<"$out"
+
+run older v0.0.9
+ends_untouched
+check "says why" grep -q 'v0.0.9 is older than the pinned v0.1.0' <<<"$out"
+
+# A repeated dispatch, with a branch some dead run left.
+run again v0.2.0 'sed -i "s|v0.1.0@sha256:old|v0.2.0@sha256:new|" images/a/Dockerfile
+  git commit -qam bumped; ALLOW=1 git push -q origin main main:supervisor-release'
+ends_bumped
+check "nothing was asked of GitHub" [ ! -s "$STATE/log" ]
+
+# shellcheck disable=SC2016 # for run to expand
+# A dead run's branch and pull request for another version are taken over.
+run leftover v0.2.0 'git commit -q --allow-empty -m dead; git push -q origin HEAD:supervisor-release; touch "$STATE/pr"'
+ends_bumped
+check "no second pull request" [ "$(grep -c '^POST repos/o/r/pulls$' "$STATE/log" || true)" = 0 ]
+
+# The premise: pushing to main is refused.
+if git -C "$root/ok-v0.2.0/work" push -q origin HEAD:main 2>/dev/null; then
+  echo "FAIL: the test's main takes a direct push, so it proves nothing" >&2
+  exit 1
+fi
+echo "bump-supervisor: all cases passed"
