@@ -25,17 +25,30 @@ type index struct {
 }
 
 type indexPlatform struct {
-	OS            string `json:"os"`
-	Arch          string `json:"arch"`
-	BinarySHA256  string `json:"binary_sha256"`
-	ArchiveSHA256 string `json:"archive_sha256"`
-	ArchiveSize   int64  `json:"archive_size"`
-	ArchiveURL    string `json:"archive_url"`
-	BundleURL     string `json:"bundle_url"`
-	// ComponentsURL is null for an agent type with no probe: its components
-	// are not known, which is not the same as having none.
-	ComponentsURL *string `json:"components_url"`
+	OS            string     `json:"os"`
+	Arch          string     `json:"arch"`
+	BinarySHA256  string     `json:"binary_sha256"`
+	ArchiveSHA256 string     `json:"archive_sha256"`
+	ArchiveSize   int64      `json:"archive_size"`
+	ArchiveURL    string     `json:"archive_url"`
+	BundleURL     string     `json:"bundle_url"`
+	Components    components `json:"components"`
 }
+
+// components says whether the binary's component list is published. An agent
+// type with no build-time components is not_applicable, the supervisor's
+// ComponentInventory::NotApplicable. A list that could not be taken has no
+// state here, because it fails the release instead.
+type components struct {
+	Status string `json:"status"`
+	URL    string `json:"url,omitempty"`
+	SHA256 string `json:"sha256,omitempty"`
+}
+
+const (
+	componentsListed        = "listed"
+	componentsNotApplicable = "not_applicable"
+)
 
 // buildID is the SHA-256 of one "{os}/{arch} {binary sha256}\n" line per
 // platform, the lines sorted by byte.
@@ -70,14 +83,22 @@ func buildIndex(image, version, dir, baseURL string) (index, error) {
 			ArchiveSize:   c.archiveSize,
 			ArchiveURL:    at + ".tar.gz",
 			BundleURL:     at + ".tar.gz.sigstore.json",
+			Components:    components{Status: componentsNotApplicable},
 		}
 		if len(a.Probe) > 0 {
-			ext := ".components." + a.ProbeFormat
-			if err := checkList(filepath.Join(dir, name+ext), a.ProbeFormat); err != nil {
+			file := name + ".components." + a.ProbeFormat
+			sum, err := checkList(filepath.Join(dir, file), a.ProbeFormat)
+			if err != nil {
 				return index{}, err
 			}
-			url := at + ext
-			entry.ComponentsURL = &url
+			// Under its own hash, not the archive's: a list corrected for
+			// the same binary then has a key of its own and changes the
+			// index, which is what gets it uploaded.
+			entry.Components = components{
+				Status: componentsListed,
+				URL:    fmt.Sprintf("%s/agents/sha256/%s/%s", baseURL, sum, file),
+				SHA256: sum,
+			}
 		}
 		ix.Platforms = append(ix.Platforms, entry)
 	}
@@ -85,12 +106,12 @@ func buildIndex(image, version, dir, baseURL string) (index, error) {
 	return ix, nil
 }
 
-// checkList refuses a list that names no source or receiver. Published, it
+// checkList returns a list's SHA-256. It refuses a list that names no source or receiver. Published, it
 // would read as a build that can run nothing.
-func checkList(path, format string) error {
+func checkList(path, format string) (string, error) {
 	b, err := os.ReadFile(path)
 	if err != nil {
-		return err
+		return "", err
 	}
 	ok := false
 	switch format {
@@ -101,7 +122,8 @@ func checkList(path, format string) error {
 		ok = json.Unmarshal(b, &l) == nil && len(l.Sources) > 0
 	}
 	if !ok {
-		return fmt.Errorf("%s: not a component list in the shape the supervisor parses", path)
+		return "", fmt.Errorf("%s: not a component list in the shape the supervisor parses", path)
 	}
-	return nil
+	sum := sha256.Sum256(b)
+	return hex.EncodeToString(sum[:]), nil
 }

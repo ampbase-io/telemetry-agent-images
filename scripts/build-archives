@@ -4,7 +4,8 @@
 # Cuts one release's archives from its two platform images, both already in
 # the local Docker, and writes them to <dir> with their component lists and
 # index.json. <probes> holds what scripts/probe-agent recorded natively on
-# each architecture. Fails unless every archive holds the image's own binary,
+# each architecture. sources.json records the image each archive was compared
+# with. Fails unless every archive holds the image's own binary,
 # byte for byte, and packing twice gives the same archive.
 set -euo pipefail
 
@@ -82,7 +83,9 @@ PY
 done
 
 "$tmp/archives" index -image "$name" -version "$version" -base-url "$BASE_URL" -dir "$dir" > "$dir/index.json"
-cat "$dir/index.json"
+jq -n --arg amd64 "${refs[amd64]}" --arg arm64 "${refs[arm64]}" \
+  '{"linux/amd64": $amd64, "linux/arm64": $arm64}' > "$dir/sources.json"
+cat "$dir/index.json" "$dir/sources.json"
 
 # The build id by another implementation.
 [ "$(jq -r '.platforms[] | "\(.os)/\(.arch) \(.binary_sha256)"' "$dir/index.json" | LC_ALL=C sort | sha256sum | cut -d' ' -f1)" \

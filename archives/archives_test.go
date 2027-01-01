@@ -161,8 +161,8 @@ func TestIndex(t *testing.T) {
 		t.Fatal(err)
 	}
 	for i, p := range ix.Platforms {
-		if p.ComponentsURL != nil {
-			t.Errorf("refinery has no probe, but its index has a component list: %s", *p.ComponentsURL)
+		if p.Components != (components{Status: "not_applicable"}) {
+			t.Errorf("refinery has no components to list, but its index says %+v", p.Components)
 		}
 		sum := sha256.Sum256([]byte(platforms[i].Arch))
 		if p.BinarySHA256 != hex.EncodeToString(sum[:]) {
@@ -194,14 +194,27 @@ func TestIndexNeedsAWholeComponentList(t *testing.T) {
 	if _, err := buildIndex("vector", "1.2.3", dir, "x"); err == nil || !strings.Contains(err.Error(), "no such file") {
 		t.Errorf("no list: err = %v", err)
 	}
-	for body, ok := range map[string]bool{`{"sources":["file"]}`: true, `{"sources":[]}`: false, ``: false} {
+	seen := map[string]bool{}
+	for body, ok := range map[string]bool{`{"sources":["file"]}`: true, `{"sources":["file","exec"]}`: true, `{"sources":[]}`: false, ``: false} {
 		for _, p := range platforms {
 			if err := os.WriteFile(filepath.Join(dir, stem("vector", "1.2.3", p)+".components.json"), []byte(body), 0o644); err != nil {
 				t.Fatal(err)
 			}
 		}
-		if _, err := buildIndex("vector", "1.2.3", dir, "x"); (err == nil) != ok {
+		ix, err := buildIndex("vector", "1.2.3", dir, "x")
+		if (err == nil) != ok {
 			t.Errorf("list %q: err = %v", body, err)
 		}
+		if !ok {
+			continue
+		}
+		// Another list for the same binary is another index and another key.
+		sum := sha256.Sum256([]byte(body))
+		got, sha := ix.Platforms[0].Components, hex.EncodeToString(sum[:])
+		want := components{"listed", "x/agents/sha256/" + sha + "/vector_1.2.3_linux_amd64.components.json", sha}
+		if got != want || seen[got.URL] {
+			t.Errorf("list %q: components = %+v, want %+v, not seen before", body, got, want)
+		}
+		seen[got.URL] = true
 	}
 }

@@ -61,7 +61,7 @@ same() {
 
 # Read first and not piped in, so that an index jq cannot read stops the run
 # rather than publishing with nothing uploaded.
-rows=$(jq -er '.platforms[] | [.archive_url, .bundle_url, .components_url // ""] | @tsv' "$dir/index.json")
+rows=$(jq -er '.platforms[] | [.archive_url, .bundle_url, .components.url // ""] | @tsv' "$dir/index.json")
 while IFS=$'\t' read -r archive bundle components; do
   put_once "$archive"
   put_once "$bundle"

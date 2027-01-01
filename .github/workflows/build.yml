@@ -89,7 +89,13 @@ jobs:
           SMOKE_CASE: ${{ github.workspace }}/images/${{ matrix.image }}/smoke
         run: go test -count=1 -v ./...
       # The archive tool's tests run here for both architectures: an archive
-      # has to come out the same on either.
+      # has to come out the same on either. With the Go that cuts them, since
+      # the golden hash is that release's.
+      - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6
+        if: contains(fromJSON(needs.images.outputs.archived), matrix.image)
+        with:
+          go-version-file: archives/go.mod
+          cache: false
       - name: Archive tests
         if: contains(fromJSON(needs.images.outputs.archived), matrix.image)
         working-directory: archives
@@ -220,9 +226,11 @@ jobs:
           subject-digest: ${{ steps.build.outputs.digest }}
           push-to-registry: true
       # Not conditional on this run having published: it signs only what is
-      # unsigned, so a run on main's head also finishes the job for an image
-      # published before, or by a run that failed here. The gate sets `tree`
-      # only on main's head.
+      # unsigned, so a run on main's head also signs the platforms of an image
+      # published before, or by a run that failed here. It does not sign the
+      # index: a run that failed between the push and Sign leaves that
+      # unsigned, and a re-run stands down above. The gate sets `tree` only on
+      # main's head.
       - name: Sign each platform
         if: steps.gate.outputs.tree != '' && contains(fromJSON(needs.images.outputs.archived), matrix.image)
         env:
@@ -233,11 +241,13 @@ jobs:
   # On main's head they come from the published image; anywhere else from a
   # local build, which is how a pull request runs every check but the ones on
   # a signature made here.
+  #
+  # It waits for publish but not for its success, which covers every image: a
+  # Fluent Bit failure must not hold the others back. An image that was not
+  # published fails its own job here, on the source tree check.
   archives:
     needs: [images, test, publish]
-    if: >-
-      !cancelled() && needs.test.result == 'success' &&
-      (needs.publish.result == 'success' || needs.publish.result == 'skipped')
+    if: ${{ !cancelled() && needs.test.result == 'success' }}
     strategy:
       fail-fast: false
       matrix:
@@ -269,7 +279,12 @@ jobs:
           AGENT_VERSION: ${{ steps.versions.outputs.agent_version }}
           SUPERVISOR_VERSION: ${{ steps.versions.outputs.supervisor_version }}
         run: |
-          if [ "$PUBLISHES" = true ] && scripts/is-main-head; then
+          is_head=false
+          if [ "$PUBLISHES" = true ]; then
+            is_head=$(scripts/is-main-head)
+          fi
+          echo "is_head=$is_head" >> "$GITHUB_OUTPUT"
+          if [ "$is_head" = true ]; then
             tag="${REPOSITORY}:${AGENT_VERSION}-ampbase${SUPERVISOR_VERSION}"
             index=$(docker buildx imagetools inspect --raw "$tag")
             for arch in amd64 arm64; do
@@ -298,6 +313,11 @@ jobs:
         run: |
           mkdir "$RUNNER_TEMP/release"
           scripts/build-archives "$IMAGE" "$AGENT_VERSION" "$RUNNER_TEMP/probes" "$RUNNER_TEMP/release" "$AMD64" "$ARM64"
+      - name: The mirror job refuses archives from a local build
+        if: steps.refs.outputs.is_head != 'true'
+        run: |
+          scripts/expect-failure 'not cut from the published image' \
+            scripts/check-sources "$RUNNER_TEMP/release" "$REPOSITORY"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: unsigned-${{ matrix.image }}
@@ -339,6 +359,9 @@ jobs:
       matrix:
         image: ${{ fromJSON(needs.images.outputs.archived) }}
     runs-on: ubuntu-24.04
+    # The environment holds the mirror's credentials and admits only main, so
+    # a workflow edited on another branch cannot read them.
+    environment: agent-archives
     # One at a time for each image, and only for main's head, as for publish:
     # an older run must not put a version's index back.
     concurrency:
@@ -360,11 +383,15 @@ jobs:
       - name: Stand down unless this is main's head
         id: head
         run: |
-          if scripts/is-main-head; then
-            echo "is_head=true" >> "$GITHUB_OUTPUT"
-          else
+          is_head=$(scripts/is-main-head)
+          echo "is_head=$is_head" >> "$GITHUB_OUTPUT"
+          if [ "$is_head" != true ]; then
             echo "::notice::$(git rev-parse --short HEAD) is not main's head; not signing."
           fi
+      # What the archives job recorded, not a second guess at what it did.
+      - name: Require archives cut from the published image
+        if: steps.head.outputs.is_head == 'true'
+        run: scripts/check-sources "$RUNNER_TEMP/release" "ghcr.io/ampbase-io/${{ matrix.image }}"
       - name: Decide whether to sign
         id: gate
         if: steps.head.outputs.is_head == 'true'

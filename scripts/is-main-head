@@ -1,7 +1,13 @@
 #!/usr/bin/env bash
-# Succeeds when the checked-out commit is main's current head, the only
-# commit anything is published from.
+# Prints true when the checked-out commit is main's current head, the only
+# commit anything is published from, and false when it is not. Fails when it
+# cannot tell, so that a failed lookup is never taken for "not the head".
+# Call it as an assignment: inside `if`, that failure would be lost.
 set -euo pipefail
 
-head=$(git ls-remote origin refs/heads/main | cut -f1)
-[ "$(git rev-parse HEAD)" = "$head" ]
+head=$(git ls-remote --exit-code origin refs/heads/main | cut -f1)
+if [ "$(git rev-parse HEAD)" = "$head" ]; then
+  echo true
+else
+  echo false
+fi

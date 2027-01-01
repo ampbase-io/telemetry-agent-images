@@ -26,7 +26,7 @@ type agent struct {
 	// executable's name in the archive.
 	BinaryPath string `json:"binary_path"`
 	// Probe is what the supervisor's adapter runs to list the binary's
-	// components. Empty when the adapter has no probe (Refinery).
+	// components. Empty for an agent type with none to list (Refinery).
 	Probe       []string `json:"probe"`
 	ProbeFormat string   `json:"probe_format"`
 }

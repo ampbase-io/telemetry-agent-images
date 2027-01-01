@@ -33,8 +33,9 @@ mkdir "$tmp/release"
 cp "$fixture" "$tmp/release/a.tar.gz"
 cp "$fixture.sigstore.json" "$tmp/release/a.tar.gz.sigstore.json"
 echo '{"sources":["file"]}' > "$tmp/release/a.components.json"
-jq -n --arg at "$at" '{agent: "a", version: "1", platforms: [{archive_url: $at,
-  bundle_url: ($at + ".sigstore.json"), components_url: ($at | sub("tar.gz$"; "components.json"))}]}' \
+list_sha=$(sha256sum "$tmp/release/a.components.json" | cut -d' ' -f1)
+jq -n --arg at "$at" --arg list "$BASE_URL/agents/sha256/$list_sha/a.components.json" '{agent: "a", version: "1", platforms: [{archive_url: $at,
+  bundle_url: ($at + ".sigstore.json"), components: {status: "listed", url: $list}}]}' \
   > "$tmp/release/index.json"
 
 echo "--- a first release is uploaded and read back"
