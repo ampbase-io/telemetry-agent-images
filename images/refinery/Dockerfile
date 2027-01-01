@@ -12,11 +12,11 @@ FROM ghcr.io/ampbase-io/supervisor:v0.25.0@sha256:f80c25372fcacd8be1fad3d02c0e65
 # Docker Hub, as the collector image uses. Public ECR serves the same
 # index digest but answers the publish job's concurrent two-platform
 # resolution with 429 Too Many Requests.
-FROM honeycombio/refinery:3.4.1@sha256:34da28eac1987da612f8c152570b22fc289ef9fb84c37e5d97870c6135d9431a AS agent
+FROM honeycombio/refinery:3.5.1@sha256:4ff72a44a4d829c74b547ca9ba0d23d39388269dc4226aa89e12fd256a0ab13a AS agent
 
 # Writable directories for UID 10001. Runs on the build platform: it only
 # creates empty directories, so it needs no emulation for the other arch.
-FROM --platform=$BUILDPLATFORM alpine:3.22@sha256:5291449c3df73caf6ed85e649dec1b9e818b39a5d8c871e97afc13e9cd5e8fa8 AS dirs
+FROM --platform=$BUILDPLATFORM alpine:3.25@sha256:deacde40308b959536d03736c06b3d40e090189155a25fe244ec5c606cf9dc2e AS dirs
 RUN mkdir /empty
 
 FROM gcr.io/distroless/static-debian12:latest@sha256:d75cdd72874d4790092fcb1b058493ecf6bb5bf2b2b897045b00ff01d91843f2
