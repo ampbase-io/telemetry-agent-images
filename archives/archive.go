@@ -15,7 +15,10 @@ import (
 	"time"
 )
 
-const manifestName = "manifest.json"
+const (
+	manifestName = "manifest.json"
+	licenseName  = "LICENSE"
+)
 
 // manifest is the archive's record of what the binary is. It sits under the
 // archive's signature, which is what binds a version to a binary: the signing
@@ -50,10 +53,10 @@ func checkMachine(binary io.ReaderAt, arch string) error {
 	return nil
 }
 
-// pack writes the archive. Nothing but the two files' bytes reaches the
+// pack writes the archive. Nothing but the three files' bytes reaches the
 // output, so the same inputs give the same archive. The bytes also depend on
 // this Go release's compressor; TestPackGolden fails when that changes them.
-func pack(w io.Writer, executable string, m manifest, binary io.Reader, size int64) error {
+func pack(w io.Writer, executable string, m manifest, binary io.Reader, size int64, license []byte) error {
 	head, err := m.encode()
 	if err != nil {
 		return err
@@ -70,6 +73,7 @@ func pack(w io.Writer, executable string, m manifest, binary io.Reader, size int
 	}{
 		{manifestName, 0o644, int64(len(head)), bytes.NewReader(head)},
 		{executable, 0o755, size, binary},
+		{licenseName, 0o644, int64(len(license)), bytes.NewReader(license)},
 	} {
 		if err := tw.WriteHeader(&tar.Header{
 			Typeflag: tar.TypeReg,
@@ -93,11 +97,13 @@ type contents struct {
 	archiveSHA256 string
 	archiveSize   int64
 	binarySHA256  string
+	licenseSHA256 string
 	manifest      manifest
 }
 
-// read hashes an archive and the executable in it, and refuses one that holds
-// anything other than the manifest and that executable.
+// read hashes an archive, and the executable and licence in it. It refuses one
+// that holds anything but the manifest, that executable and the licence, in
+// that order.
 func read(r io.Reader, executable string) (contents, error) {
 	var c contents
 	sum := sha256.New()
@@ -108,7 +114,7 @@ func read(r io.Reader, executable string) (contents, error) {
 		return c, fmt.Errorf("archive is damaged: %w", err)
 	}
 	tr := tar.NewReader(gz)
-	for i, want := range []string{manifestName, executable} {
+	for i, want := range []string{manifestName, executable, licenseName} {
 		h, err := tr.Next()
 		if err != nil {
 			return c, fmt.Errorf("archive is damaged: entry %d: %w", i, err)
@@ -122,11 +128,15 @@ func read(r io.Reader, executable string) (contents, error) {
 			}
 			continue
 		}
-		bin := sha256.New()
-		if _, err := io.Copy(bin, tr); err != nil {
+		file := sha256.New()
+		if _, err := io.Copy(file, tr); err != nil {
 			return c, fmt.Errorf("archive is damaged: %w", err)
 		}
-		c.binarySHA256 = hex.EncodeToString(bin.Sum(nil))
+		if want == executable {
+			c.binarySHA256 = hex.EncodeToString(file.Sum(nil))
+		} else {
+			c.licenseSHA256 = hex.EncodeToString(file.Sum(nil))
+		}
 	}
 	if h, err := tr.Next(); err == nil {
 		return c, fmt.Errorf("archive holds an extra entry %q", h.Name)
@@ -147,7 +157,8 @@ func read(r io.Reader, executable string) (contents, error) {
 }
 
 // readFor reads the archive at path and checks that its manifest names the
-// agent, version and platform it is filed under.
+// agent, version and platform it is filed under, and its licence the one
+// agents.json pins.
 func readFor(path string, a agent, version string, p platform) (contents, error) {
 	f, err := os.Open(path)
 	if err != nil {
@@ -161,6 +172,9 @@ func readFor(path string, a agent, version string, p platform) (contents, error)
 	want := manifest{AgentType: a.AgentType, Version: version, OS: p.OS, Arch: p.Arch}
 	if c.manifest != want {
 		return c, fmt.Errorf("%s: manifest is %+v, want %+v", path, c.manifest, want)
+	}
+	if c.licenseSHA256 != a.LicenseSHA256 {
+		return c, fmt.Errorf("%s: licence hash mismatch: archive holds %s, agents.json pins %s", path, c.licenseSHA256, a.LicenseSHA256)
 	}
 	return c, nil
 }

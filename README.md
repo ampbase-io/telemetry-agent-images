@@ -135,12 +135,13 @@ archive. This repo cuts one from each platform's image of the collector,
 Vector and Refinery. Fluent Bit has none: its binary does not run without
 the libraries in its image.
 
-The archive is a tar.gz of two files, in this order:
+The archive is a tar.gz of exactly three files, in this order:
 
 - `manifest.json`: `{"agent_type":…,"version":…,"os":…,"arch":…}`.
   `version` is the image's `io.ampbase.agent.version` label. The signing
   identity names no version, so this file is what ties one to the binary.
 - the executable, byte for byte the one in the image.
+- `LICENSE`, upstream's own, for every agent under that name.
 
 | Agent | `agent_type` | Executable |
 |---|---|---|
@@ -152,6 +153,25 @@ The same binary always gives the same archive, so a supervisor release,
 which changes every image and no agent, changes no archive. That holds for
 one Go release: `archives/go.mod` pins it, and a test fails if the
 compressor's output moves.
+
+### Licences
+
+No upstream image ships its agent's `LICENSE`, so it is taken from the
+repository the image is released from, at the version's tag:
+
+| Agent | Repository |
+|---|---|
+| `otelcol-contrib` | `open-telemetry/opentelemetry-collector-releases` |
+| `vector` | `vectordotdev/vector` |
+| `refinery` | `honeycombio/refinery` |
+
+`archives/agents.json` pins the file's SHA-256. If a new version changes it,
+the build fails until someone has read the new text and updated the hash.
+
+`LICENSE` is the project's own licence and nothing more. Each binary also
+contains many third-party modules, the contrib collector most of all, under
+licences of their own. The archive does not list those or carry their texts,
+and it does not carry the `NOTICE` files some of these projects publish.
 
 ### Layout
 
@@ -184,9 +204,9 @@ names has been read back and verified.
       "os": "linux",
       "arch": "amd64",
       "binary_sha256": "2425bdf5…",
-      "archive_sha256": "a6909a96…",
-      "archive_size": 112638239,
-      "archive_url": "https://ampbase.io/releases/agents/sha256/a6909a96…/otelcol-contrib_0.162.0_linux_amd64.tar.gz",
+      "archive_sha256": "…",
+      "archive_size": 112642000,
+      "archive_url": "https://ampbase.io/releases/agents/sha256/…/otelcol-contrib_0.162.0_linux_amd64.tar.gz",
       "bundle_url": "….tar.gz.sigstore.json",
       "components": {
         "status": "listed",
@@ -238,7 +258,8 @@ agent, version and platform has the same signer. After the signature, a
 verifier must compare all four fields of `manifest.json` with what it was
 offered, `agent_type`, `version`, `os` and `arch`, and refuse on any
 difference. Without that, an older version or another agent's archive
-offered under this one's name passes.
+offered under this one's name passes. It should also accept those three
+files in that order and nothing else.
 
 ```sh
 cosign verify-blob otelcol-contrib_0.162.0_linux_amd64.tar.gz \
@@ -301,6 +322,7 @@ Each image is a directory under `images/` holding:
   delivered under that config-map key (Refinery's).
 
 To publish archives for it too, add it to `archives/agents.json`, with
+its upstream repository and the SHA-256 of that repository's `LICENSE`, and
 `components` set to `listed` and the command the supervisor's adapter runs
 to list them, or to `not_applicable` if it has no build-time ones. Its
 binary must run on its own, with no library from the image.

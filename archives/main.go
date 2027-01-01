@@ -13,7 +13,7 @@ import (
 )
 
 const usage = `usage:
-  archives pack  -image NAME -version V -arch ARCH -binary FILE -dir DIR
+  archives pack  -image NAME -version V -arch ARCH -binary FILE -license FILE -dir DIR
   archives check -image NAME -version V -arch ARCH -binary FILE -dir DIR
   archives index -image NAME -version V -base-url URL -dir DIR
 
@@ -36,6 +36,7 @@ func run(args []string, stdout io.Writer) error {
 	version := fs.String("version", "", "agent version")
 	arch := fs.String("arch", "", "GOARCH of the binary")
 	binary := fs.String("binary", "", "the agent binary, taken from the image")
+	license := fs.String("license", "", "upstream's LICENSE")
 	dir := fs.String("dir", "", "directory holding the archives")
 	baseURL := fs.String("base-url", "", "URL the mirror is served at")
 	if err := fs.Parse(args[1:]); err != nil {
@@ -53,7 +54,7 @@ func run(args []string, stdout io.Writer) error {
 
 	switch args[0] {
 	case "pack":
-		return packFile(archive, a, *version, p, *binary)
+		return packFile(archive, a, *version, p, *binary, *license)
 	case "check":
 		c, err := readFor(archive, a, *version, p)
 		if err != nil {
@@ -83,7 +84,14 @@ func run(args []string, stdout io.Writer) error {
 	return errors.New(usage)
 }
 
-func packFile(dest string, a agent, version string, p platform, binary string) error {
+func packFile(dest string, a agent, version string, p platform, binary, license string) error {
+	lic, err := os.ReadFile(license)
+	if err != nil {
+		return fmt.Errorf("licence: %w", err)
+	}
+	if sum := sha256.Sum256(lic); hex.EncodeToString(sum[:]) != a.LicenseSHA256 {
+		return fmt.Errorf("licence hash mismatch: %s is %x, agents.json pins %s", license, sum, a.LicenseSHA256)
+	}
 	in, err := os.Open(binary)
 	if err != nil {
 		return err
@@ -101,7 +109,7 @@ func packFile(dest string, a agent, version string, p platform, binary string) e
 		return err
 	}
 	m := manifest{AgentType: a.AgentType, Version: version, OS: p.OS, Arch: p.Arch}
-	return errors.Join(pack(out, a.executable(), m, in, st.Size()), out.Close())
+	return errors.Join(pack(out, a.executable(), m, in, st.Size(), lic), out.Close())
 }
 
 func hashFile(path string) (string, error) {

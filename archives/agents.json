@@ -2,6 +2,8 @@
   "otelcol-contrib": {
     "agent_type": "otelcol",
     "binary_path": "/usr/bin/otelcol",
+    "license_repo": "open-telemetry/opentelemetry-collector-releases",
+    "license_sha256": "c71d239df91726fc519c6eb72d318ec65820627232b2f796219e87dcf35d0ab4",
     "components": "listed",
     "probe": ["components"],
     "probe_format": "yaml"
@@ -9,11 +11,15 @@
   "refinery": {
     "agent_type": "refinery",
     "binary_path": "/usr/local/bin/refinery",
+    "license_repo": "honeycombio/refinery",
+    "license_sha256": "c71d239df91726fc519c6eb72d318ec65820627232b2f796219e87dcf35d0ab4",
     "components": "not_applicable"
   },
   "vector": {
     "agent_type": "vector",
     "binary_path": "/usr/local/bin/vector",
+    "license_repo": "vectordotdev/vector",
+    "license_sha256": "60222c28c1a7f6a92c7df98e5c5f4459e624e6e285e0b9b94467af5f6ab3343d",
     "components": "listed",
     "probe": ["list", "--format", "json"],
     "probe_format": "json"

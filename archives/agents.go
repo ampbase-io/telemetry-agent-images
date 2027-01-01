@@ -25,6 +25,12 @@ type agent struct {
 	// BinaryPath is where the image keeps the binary. Its base name is the
 	// executable's name in the archive.
 	BinaryPath string `json:"binary_path"`
+	// LicenseRepo is the GitHub repository the binary's image is released
+	// from. Its LICENSE at the version's tag goes in the archive, because none
+	// of these images carries its own. LicenseSHA256 pins that file, so one
+	// that changes upstream fails the cut until someone has read it.
+	LicenseRepo   string `json:"license_repo"`
+	LicenseSHA256 string `json:"license_sha256"`
 	// Components is the index's components.status: listed, or not_applicable
 	// for an agent type with no build-time components. It is written out, not
 	// inferred from a missing probe, so that an agent added without one fails.
@@ -37,6 +43,9 @@ type agent struct {
 func (a agent) executable() string { return path.Base(a.BinaryPath) }
 
 func (a agent) validate() error {
+	if a.LicenseRepo == "" || len(a.LicenseSHA256) != 64 {
+		return fmt.Errorf("license_repo and license_sha256 are both required")
+	}
 	hasProbe := len(a.Probe) > 0 && a.ProbeFormat != ""
 	switch {
 	case a.Components == componentsListed && hasProbe:

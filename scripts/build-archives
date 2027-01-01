@@ -5,8 +5,9 @@
 # the local Docker, and writes them to <dir> with their component lists and
 # index.json. <probes> holds what scripts/probe-agent recorded natively on
 # each architecture. sources.json records the image each archive was compared
-# with. Fails unless every archive holds the image's own binary,
-# byte for byte, and packing twice gives the same archive.
+# with. Fails unless every archive holds the image's own binary, byte for
+# byte, and the licence agents.json pins, and packing twice gives the same
+# archive.
 set -euo pipefail
 
 name="${1:?image name}" version="${2:?version}" probes="${3:?probes}" dir="${4:?dir}"
@@ -22,6 +23,12 @@ mkdir "$tmp/again" "$tmp/control"
 
 (cd "$here/../archives" && go build -o "$tmp/archives" .)
 
+# Upstream's licence at the tag this version names. A tag can move; the hash
+# in agents.json is what `archives pack` and `archives check` hold it to.
+curl -fsS --retry 5 --retry-all-errors -o "$tmp/LICENSE" \
+  "https://raw.githubusercontent.com/$(jq -r .license_repo <<<"$agent")/v${version#v}/LICENSE"
+sed '1s/^/x/' "$tmp/LICENSE" > "$tmp/altered-license"
+
 for arch in amd64 arm64; do
   ref="${refs[$arch]}"
   stem="${name}_${version}_linux_${arch}"
@@ -35,13 +42,13 @@ for arch in amd64 arm64; do
   fi
 
   "$here/agent-binary" "$ref" "$arch" "$path" "$binary"
-  "$tmp/archives" pack "${args[@]}" -binary "$binary" -dir "$dir"
+  "$tmp/archives" pack "${args[@]}" -binary "$binary" -license "$tmp/LICENSE" -dir "$dir"
 
   # A second pack, from a copy whose time and mode differ.
   cp "$binary" "$tmp/copy"
   chmod 600 "$tmp/copy"
   touch -d 2001-01-01 "$tmp/copy"
-  "$tmp/archives" pack "${args[@]}" -binary "$tmp/copy" -dir "$tmp/again"
+  "$tmp/archives" pack "${args[@]}" -binary "$tmp/copy" -license "$tmp/LICENSE" -dir "$tmp/again"
   cmp "$dir/$stem.tar.gz" "$tmp/again/$stem.tar.gz"
   echo "$stem.tar.gz: packing again gives the same bytes"
 
@@ -58,6 +65,12 @@ for arch in amd64 arm64; do
   if [ -n "$format" ]; then
     cp "$probes/$arch.components" "$dir/$stem.components.$format"
   fi
+
+  # Controls: no licence, then an altered one.
+  "$here/expect-failure" 'no such file' \
+    "$tmp/archives" pack "${args[@]}" -binary "$binary" -license "$tmp/none" -dir "$tmp/control"
+  "$here/expect-failure" 'licence hash mismatch' \
+    "$tmp/archives" pack "${args[@]}" -binary "$binary" -license "$tmp/altered-license" -dir "$tmp/control"
 
   # Controls: change one byte of the binary, and one of the archive. Both in
   # the middle: a binary's ends hold headers, and pack refuses a broken one.
@@ -76,7 +89,7 @@ open(damaged, "wb").write(data)
 PY
   "$here/expect-failure" 'archive is damaged' \
     "$tmp/archives" check "${args[@]}" -binary "$binary" -dir "$tmp/control"
-  "$tmp/archives" pack "${args[@]}" -binary "$tmp/copy" -dir "$tmp/control"
+  "$tmp/archives" pack "${args[@]}" -binary "$tmp/copy" -license "$tmp/LICENSE" -dir "$tmp/control"
   "$here/expect-failure" 'binary hash mismatch' \
     "$tmp/archives" check "${args[@]}" -binary "$binary" -dir "$tmp/control"
   rm "$binary" "$tmp/copy" "$tmp"/*/"$stem.tar.gz"
