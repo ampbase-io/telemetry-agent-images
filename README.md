@@ -121,6 +121,123 @@ gh attestation verify oci://ghcr.io/ampbase-io/otelcol-contrib:0.162.0-ampbase0.
   --repo ampbase-io/telemetry-agent-images
 ```
 
+For the collector, Vector and Refinery each platform's manifest is signed
+as well as the index, so a verifier that starts from one platform's digest
+finds a signature. The signer is always this, compared whole:
+
+- identity `https://github.com/ampbase-io/telemetry-agent-images/.github/workflows/build.yml@refs/heads/main`
+- issuer `https://token.actions.githubusercontent.com`
+
+## Agent archives
+
+An Ampbase supervisor that manages its agent's binary installs it from an
+archive. This repo cuts one from each platform's image of the collector,
+Vector and Refinery. Fluent Bit has none: its binary does not run without
+the libraries in its image.
+
+The archive is a tar.gz of two files, in this order:
+
+- `manifest.json`: `{"agent_type":…,"version":…,"os":…,"arch":…}`.
+  `version` is the image's `io.ampbase.agent.version` label. The signing
+  identity names no version, so this file is what ties one to the binary.
+- the executable, `otelcol`, `vector` or `refinery`, byte for byte the one
+  in the image.
+
+The same binary always gives the same archive, so a supervisor release,
+which changes every image and no agent, changes no archive. That holds for
+one Go release: `archives/go.mod` pins it, and a test fails if the
+compressor's output moves.
+
+### Layout
+
+Everything is under `https://ampbase.io/releases/agents/`, where `{file}`
+is `{agent}_{version}_{os}_{arch}` and `{agent}` is the image's name:
+
+| Path | What |
+|---|---|
+| `{agent}/{version}/index.json` | the release's index |
+| `sha256/{archive sha256}/{file}.tar.gz` | the archive |
+| `sha256/{archive sha256}/{file}.tar.gz.sigstore.json` | its signature, a Sigstore bundle (v0.3) |
+| `sha256/{archive sha256}/{file}.components.yaml` (collector), `.components.json` (Vector) | its component list |
+
+Nothing under `sha256/` is ever overwritten. An index is replaced only when
+the same version is published with other binaries; the archives it named
+before stay where they were. The index is uploaded last, once everything it
+names has been read back and verified.
+
+### The index
+
+```json
+{
+  "schema_version": 1,
+  "build_id": "7c3c0e68a2323a6f13bbe3fb5d3572806cb83d8bd1d23850c73e238f99d7047e",
+  "agent": "otelcol-contrib",
+  "agent_type": "otelcol",
+  "version": "0.162.0",
+  "platforms": [
+    {
+      "os": "linux",
+      "arch": "amd64",
+      "binary_sha256": "2425bdf5…",
+      "archive_sha256": "a6909a96…",
+      "archive_size": 112638239,
+      "archive_url": "https://ampbase.io/releases/agents/sha256/a6909a96…/otelcol-contrib_0.162.0_linux_amd64.tar.gz",
+      "bundle_url": "….tar.gz.sigstore.json",
+      "components_url": "….components.yaml"
+    }
+  ]
+}
+```
+
+`platforms` always holds `linux/amd64` and `linux/arm64`. `components_url`
+is `null` for an agent whose components are not known (Refinery). The index
+is not signed: trust an archive for its bundle.
+
+`build_id` is the SHA-256 of one line per platform,
+`{os}/{arch} {binary sha256}\n`, in lowercase hex, with the lines sorted by
+byte. A test vector:
+
+```sh
+printf 'linux/amd64 %064d\nlinux/arm64 %064d\n' 1 2 | sha256sum
+# 86ffbc7b2ca88ca7f1f24fa70bd43535bd54bc45a1d0d0f5941b08db3c0ed731
+```
+
+### Component lists
+
+A list is the unedited output of the command the supervisor runs to ask a
+binary what it contains: `otelcol components`, or `vector list --format
+json`. Refinery has no such command and so no list. **It is an unsigned
+convenience**, used only to decide whether to offer a build to a host whose
+config needs some component. It says nothing about whether to trust one.
+
+### Verifying an archive
+
+```sh
+cosign verify-blob otelcol-contrib_0.162.0_linux_amd64.tar.gz \
+  --bundle otelcol-contrib_0.162.0_linux_amd64.tar.gz.sigstore.json \
+  --certificate-identity https://github.com/ampbase-io/telemetry-agent-images/.github/workflows/build.yml@refs/heads/main \
+  --certificate-oidc-issuer https://token.actions.githubusercontent.com
+```
+
+Add `--trusted-root <file>` to do it with no network; `cosign trusted-root
+create --with-default-services --out <file>` writes that file.
+
+### The mirror's credentials
+
+`build.yml` uploads when these two repository secrets are set. Until then
+it attaches the signed files to the workflow run (`archives-{agent}`) and
+warns.
+
+| Secret | What |
+|---|---|
+| `TIGRIS_AGENT_ARCHIVES_ACCESS_KEY` | a Tigris access key id |
+| `TIGRIS_AGENT_ARCHIVES_SECRET_KEY` | its secret |
+
+The key needs `s3:PutObject` on
+`arn:aws:s3:::ampbase-supervisor-releases/agents/*` and nothing else. That
+bucket already serves `ampbase.io/releases/`, and also holds the
+supervisor's own releases, so do not use the key that publishes those.
+
 ## Adding an agent
 
 Each image is a directory under `images/` holding:
@@ -135,6 +252,10 @@ Each image is a directory under `images/` holding:
   delivers. An agent that takes several files has a
   `smoke/remote-config/` directory instead, each `<key>.yaml` in it
   delivered under that config-map key (Refinery's).
+
+To publish archives for it too, add it to `archives/agents.json`, with the
+command the supervisor's adapter runs to list components if it has one. Its
+binary must run on its own, with no library from the image.
 
 To run the smoke test locally (Linux only: the container reaches the
 test's OpAMP server over host networking, which Docker Desktop lacks):

@@ -1,0 +1,20 @@
+#!/usr/bin/env bash
+# Usage: scripts/verify-bundle <file> <bundle> <trusted-root>
+#
+# Verifies a keyless Sigstore bundle over a file as a supervisor does: the
+# signer's identity and issuer compared whole, and no network. IDENTITY and
+# ISSUER name the signer. cosign runs in a network namespace with no
+# interface up, so it cannot quietly fetch what the bundle lacks.
+set -euo pipefail
+
+file="${1:?file}" bundle="${2:?bundle}" root="${3:?trusted root}"
+: "${IDENTITY:?}" "${ISSUER:?}"
+
+isolate=(unshare --net)
+[ "$(id -u)" = 0 ] || isolate=(sudo --non-interactive unshare --net)
+"${isolate[@]}" "$(command -v cosign)" verify-blob \
+  --bundle "$bundle" \
+  --trusted-root "$root" \
+  --certificate-identity "$IDENTITY" \
+  --certificate-oidc-issuer "$ISSUER" \
+  "$file"

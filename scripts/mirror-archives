@@ -1,0 +1,92 @@
+#!/usr/bin/env bash
+# Usage: scripts/mirror-archives <dir> <trusted-root>
+#
+# Uploads one release, as <dir>/index.json lists it, to the S3 bucket BUCKET,
+# which is served at BASE_URL. AWS_* in the environment hold the endpoint and
+# the credentials.
+#
+# An archive, its bundle and its component list are put only if the key is
+# free, so nothing on the mirror is overwritten: a bundle already there signs
+# the same archive and stays. Everything is then read back from BASE_URL and
+# checked as a host would, and only after that does the index name it. The
+# index is the one object that is replaced, when a version's binaries change.
+set -euo pipefail
+
+here=$(dirname "$0")
+dir="${1:?dir}" root="${2:?trusted root}"
+: "${BUCKET:?}" "${BASE_URL:?}" "${IDENTITY:?}" "${ISSUER:?}"
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT
+
+key_of() {
+  if [[ "$1" != "$BASE_URL/agents/"* ]]; then
+    echo "error: $1 is not under $BASE_URL/agents/" >&2
+    return 1
+  fi
+  echo "${1#"$BASE_URL/"}"
+}
+
+content_type() {
+  case "$1" in
+    *.tar.gz) echo application/gzip ;;
+    *.json) echo application/json ;;
+    *.yaml) echo application/yaml ;;
+    *) echo application/octet-stream ;;
+  esac
+}
+
+put_once() {
+  local url="$1" key err
+  key=$(key_of "$url")
+  if err=$(aws s3api put-object --bucket "$BUCKET" --key "$key" \
+      --body "$dir/$(basename "$url")" --content-type "$(content_type "$url")" \
+      --if-none-match '*' 2>&1 >/dev/null); then
+    echo "put  $key"
+  elif grep -q '(PreconditionFailed)' <<<"$err"; then
+    echo "kept $key"
+  else
+    printf 'error: put %s: %s\n' "$key" "$err" >&2
+    return 1
+  fi
+}
+
+fetch() { curl -fsS --retry 5 --retry-all-errors -o "$tmp/$(basename "$1")" "$1"; }
+
+same() {
+  cmp "$dir/$(basename "$1")" "$tmp/$(basename "$1")" || {
+    echo "error: $1 does not serve what this run built" >&2
+    return 1
+  }
+}
+
+# Read first and not piped in, so that an index jq cannot read stops the run
+# rather than publishing with nothing uploaded.
+rows=$(jq -er '.platforms[] | [.archive_url, .bundle_url, .components_url // ""] | @tsv' "$dir/index.json")
+while IFS=$'\t' read -r archive bundle components; do
+  put_once "$archive"
+  put_once "$bundle"
+  fetch "$archive"
+  same "$archive"
+  fetch "$bundle"
+  "$here/verify-bundle" "$tmp/$(basename "$archive")" "$tmp/$(basename "$bundle")" "$root"
+  if [ -n "$components" ]; then
+    put_once "$components"
+    fetch "$components"
+    same "$components"
+  fi
+done <<<"$rows"
+
+index_url="$BASE_URL/agents/$(jq -r '"\(.agent)/\(.version)"' "$dir/index.json")/index.json"
+aws s3api put-object --bucket "$BUCKET" --key "$(key_of "$index_url")" \
+  --body "$dir/index.json" --content-type application/json \
+  --cache-control no-cache >/dev/null
+# A replaced object can be served stale for a moment.
+for _ in 1 2 3 4 5; do
+  fetch "$index_url"
+  if same "$index_url"; then
+    break
+  fi
+  sleep 5
+done
+same "$index_url"
+echo "published $index_url"

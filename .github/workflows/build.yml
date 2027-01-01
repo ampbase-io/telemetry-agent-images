@@ -7,7 +7,9 @@ name: build
 # has moved the supervisor pin. See the publish job's gate.
 #
 # For the images in archives/agents.json, every run also cuts the archives a
-# supervisor installs from, and checks them.
+# supervisor installs from, and checks them. Only a run of main's head signs
+# them and uploads them to the mirror. README.md, "Agent archives", has the
+# layout.
 
 on:
   pull_request:
@@ -20,6 +22,11 @@ on:
         description: Commit to build. Defaults to the triggering ref.
         type: string
         default: ''
+    secrets:
+      TIGRIS_AGENT_ARCHIVES_ACCESS_KEY:
+        required: false
+      TIGRIS_AGENT_ARCHIVES_SECRET_KEY:
+        required: false
 
 permissions:
   contents: read
@@ -299,3 +306,103 @@ jobs:
           # Already compressed.
           compression-level: 0
           retention-days: 7
+
+  # The signature checks and the upload, run on a file another project signed
+  # and on an S3 server in a container, so that a pull request runs them too.
+  mirror-test:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          ref: ${{ inputs.ref }}
+      - uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
+      - run: cosign trusted-root create --with-default-services --out "$RUNNER_TEMP/root.json"
+      - name: Verify a bundle offline
+        env:
+          IDENTITY: keyless@projectsigstore.iam.gserviceaccount.com
+          ISSUER: https://accounts.google.com
+          SIGNED: archives/testdata/cosign_checksums.txt
+        run: scripts/bundle-controls "$SIGNED" "$SIGNED.sigstore.json" "$RUNNER_TEMP/root.json"
+      - name: Upload to a local S3 server
+        run: scripts/mirror-test "$RUNNER_TEMP/root.json"
+
+  # Signs what the archives job cut and uploads it. Its own job because it
+  # holds the signing identity and the mirror's credentials, and so runs no
+  # agent and builds no image.
+  mirror:
+    needs: [images, archives, mirror-test]
+    if: >-
+      !cancelled() && needs.archives.result == 'success' && needs.mirror-test.result == 'success' &&
+      github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+    strategy:
+      fail-fast: false
+      matrix:
+        image: ${{ fromJSON(needs.images.outputs.archived) }}
+    runs-on: ubuntu-24.04
+    # One at a time for each image, and only for main's head, as for publish:
+    # an older run must not put a version's index back.
+    concurrency:
+      group: mirror-${{ matrix.image }}
+      cancel-in-progress: false
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          ref: ${{ inputs.ref }}
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: unsigned-${{ matrix.image }}
+          path: ${{ runner.temp }}/release
+      - name: Decide whether to sign
+        id: gate
+        env:
+          ACCESS_KEY: ${{ secrets.TIGRIS_AGENT_ARCHIVES_ACCESS_KEY }}
+          SECRET_KEY: ${{ secrets.TIGRIS_AGENT_ARCHIVES_SECRET_KEY }}
+        run: |
+          if ! scripts/is-main-head; then
+            echo "::notice::$(git rev-parse --short HEAD) is not main's head; not signing."
+            exit 0
+          fi
+          if [ -z "$ACCESS_KEY" ] || [ -z "$SECRET_KEY" ]; then
+            echo "::warning::The mirror's credentials are not set. The signed archives are attached to this run and not uploaded."
+            echo "to=run" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          # The index is uploaded last and is the same for the same
+          # binaries, so a mirror that serves this one holds all it names. A
+          # supervisor release, which moves no agent, usually ends here.
+          index="$RUNNER_TEMP/release/index.json"
+          url="$BASE_URL/agents/$(jq -r '"\(.agent)/\(.version)"' "$index")/index.json"
+          if curl -fsS "$url" | cmp -s - "$index"; then
+            echo "::notice::$url already names these archives; nothing to do."
+            exit 0
+          fi
+          echo "to=mirror" >> "$GITHUB_OUTPUT"
+      - uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
+        if: steps.gate.outputs.to != ''
+      - name: Sign, and verify offline
+        if: steps.gate.outputs.to != ''
+        run: |
+          cosign trusted-root create --with-default-services --out "$RUNNER_TEMP/root.json"
+          for archive in "$RUNNER_TEMP"/release/*.tar.gz; do
+            cosign sign-blob --yes --bundle "$archive.sigstore.json" "$archive" >/dev/null
+            scripts/bundle-controls "$archive" "$archive.sigstore.json" "$RUNNER_TEMP/root.json"
+          done
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        if: steps.gate.outputs.to == 'run'
+        with:
+          name: archives-${{ matrix.image }}
+          overwrite: true
+          path: ${{ runner.temp }}/release
+          compression-level: 0
+      - name: Upload to the mirror
+        if: steps.gate.outputs.to == 'mirror'
+        env:
+          BUCKET: ampbase-supervisor-releases
+          AWS_ACCESS_KEY_ID: ${{ secrets.TIGRIS_AGENT_ARCHIVES_ACCESS_KEY }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.TIGRIS_AGENT_ARCHIVES_SECRET_KEY }}
+          AWS_ENDPOINT_URL_S3: https://fly.storage.tigris.dev
+          AWS_REGION: auto
+        run: scripts/mirror-archives "$RUNNER_TEMP/release" "$RUNNER_TEMP/root.json"

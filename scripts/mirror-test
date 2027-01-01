@@ -1,0 +1,64 @@
+#!/usr/bin/env bash
+# Usage: scripts/mirror-test <trusted-root>
+#
+# Runs scripts/mirror-archives against an S3 server in a local container, and
+# checks that nothing it puts replaces an object. The "archive" is a file
+# cosign's own release signed keylessly (archives/testdata), so this needs no
+# signing identity and runs on a pull request.
+set -euo pipefail
+
+here=$(cd "$(dirname "$0")" && pwd)
+root="${1:?trusted root}"
+fixture="$here/../archives/testdata/cosign_checksums.txt"
+tmp=$(mktemp -d)
+server=$(docker run -d -p 127.0.0.1::9000 \
+  -e RUSTFS_ACCESS_KEY=mirrortest -e RUSTFS_SECRET_KEY=mirrortest \
+  rustfs/rustfs:1.0.0@sha256:8cc9801755448b71a786705ce76692c77e14936cccd87cf2fc31842e58f4d1ff \
+  server /data)
+trap 'docker rm -f "$server" >/dev/null; rm -rf "$tmp"' EXIT
+
+AWS_ENDPOINT_URL_S3="http://$(docker port "$server" 9000/tcp)"
+export AWS_ENDPOINT_URL_S3
+export AWS_ACCESS_KEY_ID=mirrortest AWS_SECRET_ACCESS_KEY=mirrortest AWS_REGION=us-east-1
+export BUCKET=mirror-test BASE_URL="$AWS_ENDPOINT_URL_S3/mirror-test"
+export IDENTITY=keyless@projectsigstore.iam.gserviceaccount.com ISSUER=https://accounts.google.com
+curl -fsS --retry 30 --retry-delay 1 --retry-all-errors -o /dev/null "$AWS_ENDPOINT_URL_S3/health"
+aws s3api create-bucket --bucket "$BUCKET" >/dev/null
+aws s3api put-bucket-policy --bucket "$BUCKET" --policy '{"Version":"2012-10-17","Statement":[
+  {"Effect":"Allow","Principal":{"AWS":["*"]},"Action":["s3:GetObject"],"Resource":["arn:aws:s3:::mirror-test/*"]}]}'
+
+sha=$(sha256sum "$fixture" | cut -d' ' -f1)
+at="$BASE_URL/agents/sha256/$sha/a.tar.gz"
+mkdir "$tmp/release"
+cp "$fixture" "$tmp/release/a.tar.gz"
+cp "$fixture.sigstore.json" "$tmp/release/a.tar.gz.sigstore.json"
+echo '{"sources":["file"]}' > "$tmp/release/a.components.json"
+jq -n --arg at "$at" '{agent: "a", version: "1", platforms: [{archive_url: $at,
+  bundle_url: ($at + ".sigstore.json"), components_url: ($at | sub("tar.gz$"; "components.json"))}]}' \
+  > "$tmp/release/index.json"
+
+echo "--- a first release is uploaded and read back"
+"$here/mirror-archives" "$tmp/release" "$root"
+
+echo "--- a second run keeps what is there, its bundle included"
+cp -R "$tmp/release" "$tmp/again"
+jq -c . "$fixture.sigstore.json" > "$tmp/again/a.tar.gz.sigstore.json"
+echo >> "$tmp/again/a.tar.gz.sigstore.json"
+"$here/mirror-archives" "$tmp/again" "$root" | tee "$tmp/out"
+[ "$(grep -c '^kept ' "$tmp/out")" = 3 ]
+curl -fsS "$at.sigstore.json" | cmp - "$fixture.sigstore.json"
+
+echo "--- control: other bytes under a taken key are refused, and do not land"
+cp -R "$tmp/release" "$tmp/other"
+echo tampered >> "$tmp/other/a.tar.gz"
+"$here/expect-failure" 'does not serve what this run built' \
+  "$here/mirror-archives" "$tmp/other" "$root"
+curl -fsS "$at" | cmp - "$fixture"
+
+echo "--- control: the same put without the precondition does overwrite"
+aws s3api put-object --bucket "$BUCKET" --key "agents/sha256/$sha/a.tar.gz" \
+  --body "$tmp/other/a.tar.gz" >/dev/null
+curl -fsS "$at" | cmp - "$tmp/other/a.tar.gz"
+"$here/expect-failure" 'does not serve what this run built' \
+  "$here/mirror-archives" "$tmp/release" "$root"
+echo "mirror test passed"
