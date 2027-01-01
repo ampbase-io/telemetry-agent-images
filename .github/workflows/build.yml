@@ -45,7 +45,7 @@ concurrency:
 
 jobs:
   images:
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     outputs:
       names: ${{ steps.list.outputs.names }}
       archived: ${{ steps.list.outputs.archived }}
@@ -127,7 +127,7 @@ jobs:
       fail-fast: false
       matrix:
         image: ${{ fromJSON(needs.images.outputs.names) }}
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     # One publish per image at a time. With the main-HEAD gate below, the
     # last publish to run is always of main's newest commit, so a slower
     # run of an older commit cannot move the <agent> tag back after a
@@ -252,7 +252,7 @@ jobs:
       fail-fast: false
       matrix:
         image: ${{ fromJSON(needs.images.outputs.archived) }}
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     env:
       IMAGE: ${{ matrix.image }}
       REPOSITORY: ghcr.io/ampbase-io/${{ matrix.image }}
@@ -329,7 +329,7 @@ jobs:
 
   # supervisor-release.yml itself runs only on a real supervisor release.
   supervisor-bump-test:
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
@@ -339,7 +339,7 @@ jobs:
   # The signature checks and the upload, run on a file another project signed
   # and on an S3 server in a container, so that a pull request runs them too.
   mirror-test:
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
@@ -372,7 +372,7 @@ jobs:
       fail-fast: false
       matrix:
         image: ${{ fromJSON(needs.images.outputs.archived) }}
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     # The environment holds the mirror's credentials and admits only main, so
     # a workflow edited on another branch cannot read them.
     environment: agent-archives
