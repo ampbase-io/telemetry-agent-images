@@ -1,0 +1,89 @@
+#!/usr/bin/env bash
+# Usage: scripts/build-archives <image-name> <version> <probes> <dir> <amd64-ref> <arm64-ref>
+#
+# Cuts one release's archives from its two platform images, both already in
+# the local Docker, and writes them to <dir> with their component lists and
+# index.json. <probes> holds what scripts/probe-agent recorded natively on
+# each architecture. Fails unless every archive holds the image's own binary,
+# byte for byte, and packing twice gives the same archive.
+set -euo pipefail
+
+name="${1:?image name}" version="${2:?version}" probes="${3:?probes}" dir="${4:?dir}"
+declare -A refs=([amd64]="${5:?amd64 ref}" [arm64]="${6:?arm64 ref}")
+: "${BASE_URL:?}"
+here=$(cd "$(dirname "$0")" && pwd)
+agent=$(jq -e --arg name "$name" '.[$name]' "$here/../archives/agents.json")
+path=$(jq -r .binary_path <<<"$agent")
+format=$(jq -r '.probe_format // empty' <<<"$agent")
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT
+mkdir "$tmp/again" "$tmp/control"
+
+(cd "$here/../archives" && go build -o "$tmp/archives" .)
+
+for arch in amd64 arm64; do
+  ref="${refs[$arch]}"
+  stem="${name}_${version}_linux_${arch}"
+  args=(-image "$name" -version "$version" -arch "$arch")
+  binary="$tmp/$arch"
+
+  label=$(docker image inspect "$ref" --format '{{index .Config.Labels "io.ampbase.agent.version"}}')
+  if [ "$label" != "$version" ]; then
+    echo "error: $ref is labelled agent version '$label', want $version" >&2
+    exit 1
+  fi
+
+  "$here/agent-binary" "$ref" "$arch" "$path" "$binary"
+  "$tmp/archives" pack "${args[@]}" -binary "$binary" -dir "$dir"
+
+  # A second pack, from a copy whose time and mode differ.
+  cp "$binary" "$tmp/copy"
+  chmod 600 "$tmp/copy"
+  touch -d 2001-01-01 "$tmp/copy"
+  "$tmp/archives" pack "${args[@]}" -binary "$tmp/copy" -dir "$tmp/again"
+  cmp "$dir/$stem.tar.gz" "$tmp/again/$stem.tar.gz"
+  echo "$stem.tar.gz: packing again gives the same bytes"
+
+  # The comparison is with the image read afresh, not with the file packed.
+  "$here/agent-binary" "$ref" "$arch" "$path" "$binary"
+  "$tmp/archives" check "${args[@]}" -binary "$binary" -dir "$dir"
+
+  # The list was taken from a native build of the same Dockerfile. It stands
+  # for this binary only if that build held the same one.
+  if [ "$(cat "$probes/$arch.sha256")" != "$(sha256sum < "$binary" | cut -d' ' -f1)" ]; then
+    echo "error: $stem: the component list was taken from another binary" >&2
+    exit 1
+  fi
+  if [ -n "$format" ]; then
+    cp "$probes/$arch.components" "$dir/$stem.components.$format"
+  fi
+
+  # Controls: change one byte of the binary, and one of the archive. Both in
+  # the middle: a binary's ends hold headers, and pack refuses a broken one.
+  python3 -I - "$tmp/copy" "$dir/$stem.tar.gz" "$tmp/control/$stem.tar.gz" <<'PY'
+import sys
+binary, archive, damaged = sys.argv[1:]
+with open(binary, "r+b") as f:
+    middle = f.seek(0, 2) // 2
+    f.seek(middle)
+    byte = f.read(1)[0]
+    f.seek(middle)
+    f.write(bytes([byte ^ 1]))
+data = bytearray(open(archive, "rb").read())
+data[len(data) // 2] ^= 1
+open(damaged, "wb").write(data)
+PY
+  "$here/expect-failure" 'archive is damaged' \
+    "$tmp/archives" check "${args[@]}" -binary "$binary" -dir "$tmp/control"
+  "$tmp/archives" pack "${args[@]}" -binary "$tmp/copy" -dir "$tmp/control"
+  "$here/expect-failure" 'binary hash mismatch' \
+    "$tmp/archives" check "${args[@]}" -binary "$binary" -dir "$tmp/control"
+  rm "$binary" "$tmp/copy" "$tmp"/*/"$stem.tar.gz"
+done
+
+"$tmp/archives" index -image "$name" -version "$version" -base-url "$BASE_URL" -dir "$dir" > "$dir/index.json"
+cat "$dir/index.json"
+
+# The build id by another implementation.
+[ "$(jq -r '.platforms[] | "\(.os)/\(.arch) \(.binary_sha256)"' "$dir/index.json" | LC_ALL=C sort | sha256sum | cut -d' ' -f1)" \
+  = "$(jq -r .build_id "$dir/index.json")" ]

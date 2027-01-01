@@ -5,6 +5,9 @@ name: build
 # published from main's head: after a push to main (a merged Renovate
 # bump, say), a manual run, or supervisor-release.yml calling in after it
 # has moved the supervisor pin. See the publish job's gate.
+#
+# For the images in archives/agents.json, every run also cuts the archives a
+# supervisor installs from, and checks them.
 
 on:
   pull_request:
@@ -21,6 +24,10 @@ on:
 permissions:
   contents: read
 
+env:
+  # Where the mirror's bucket is served.
+  BASE_URL: https://ampbase.io/releases
+
 concurrency:
   group: build-${{ inputs.ref || github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
@@ -30,6 +37,7 @@ jobs:
     runs-on: ubuntu-24.04
     outputs:
       names: ${{ steps.list.outputs.names }}
+      archived: ${{ steps.list.outputs.archived }}
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
@@ -39,6 +47,7 @@ jobs:
           names=$(find images -mindepth 2 -maxdepth 2 -name Dockerfile -printf '%h\n' \
             | xargs -n1 basename | sort | jq -Rnc '[inputs]')
           echo "names=$names" >> "$GITHUB_OUTPUT"
+          echo "archived=$(jq -c keys archives/agents.json)" >> "$GITHUB_OUTPUT"
 
   test:
     needs: images
@@ -68,6 +77,31 @@ jobs:
           SMOKE_IMAGE: smoke:${{ matrix.image }}
           SMOKE_CASE: ${{ github.workspace }}/images/${{ matrix.image }}/smoke
         run: go test -count=1 -v ./...
+      # The archive tool's tests run here for both architectures: an archive
+      # has to come out the same on either.
+      - name: Archive tests
+        if: contains(fromJSON(needs.images.outputs.archived), matrix.image)
+        working-directory: archives
+        run: go test -count=1 -v ./...
+      # Here because this is the job with a native runner for each
+      # architecture, and because it holds no credential: this runs the
+      # agent's own code.
+      - name: List components
+        if: contains(fromJSON(needs.images.outputs.archived), matrix.image)
+        env:
+          IMAGE: ${{ matrix.image }}
+        run: |
+          mkdir "$RUNNER_TEMP/probe"
+          scripts/probe-agent "$IMAGE" "smoke:$IMAGE" "$(go env GOARCH)" "$RUNNER_TEMP/probe"
+          head -c 600 "$RUNNER_TEMP/probe"/*
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        if: contains(fromJSON(needs.images.outputs.archived), matrix.image)
+        with:
+          name: probe-${{ matrix.image }}-${{ matrix.runner }}
+          # For a re-run, which finds its first attempt's artifact.
+          overwrite: true
+          path: ${{ runner.temp }}/probe
+          retention-days: 7
 
   publish:
     needs: [images, test]
@@ -174,3 +208,80 @@ jobs:
           subject-name: ${{ env.REPOSITORY }}
           subject-digest: ${{ steps.build.outputs.digest }}
           push-to-registry: true
+  # Cuts the archives and checks them, signing nothing and uploading nothing.
+  # On main's head they come from the published image; anywhere else from a
+  # local build, which is how a pull request runs every check but the ones on
+  # a signature made here.
+  archives:
+    needs: [images, test, publish]
+    if: >-
+      !cancelled() && needs.test.result == 'success' &&
+      (needs.publish.result == 'success' || needs.publish.result == 'skipped')
+    strategy:
+      fail-fast: false
+      matrix:
+        image: ${{ fromJSON(needs.images.outputs.archived) }}
+    runs-on: ubuntu-24.04
+    env:
+      IMAGE: ${{ matrix.image }}
+      REPOSITORY: ghcr.io/ampbase-io/${{ matrix.image }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          ref: ${{ inputs.ref }}
+      - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6
+        with:
+          go-version-file: archives/go.mod
+          cache: false
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4
+      - id: versions
+        run: scripts/image-versions "images/$IMAGE" >> "$GITHUB_OUTPUT"
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          pattern: probe-${{ matrix.image }}-*
+          path: ${{ runner.temp }}/probes
+          merge-multiple: true
+      - name: Get both platforms' images
+        id: refs
+        env:
+          PUBLISHES: ${{ github.event_name != 'pull_request' && github.ref == 'refs/heads/main' }}
+          AGENT_VERSION: ${{ steps.versions.outputs.agent_version }}
+          SUPERVISOR_VERSION: ${{ steps.versions.outputs.supervisor_version }}
+        run: |
+          if [ "$PUBLISHES" = true ] && scripts/is-main-head; then
+            tag="${REPOSITORY}:${AGENT_VERSION}-ampbase${SUPERVISOR_VERSION}"
+            index=$(docker buildx imagetools inspect --raw "$tag")
+            for arch in amd64 arm64; do
+              digest=$(jq -er --arg arch "$arch"                 '.manifests[] | select(.platform.os == "linux" and .platform.architecture == $arch) | .digest' <<<"$index")
+              ref="${REPOSITORY}@${digest}"
+              docker pull --quiet --platform "linux/$arch" "$ref"
+              tree=$(docker image inspect "$ref" --format '{{index .Config.Labels "io.ampbase.source.tree"}}')
+              if [ "$tree" != "$(git rev-parse "HEAD:images/$IMAGE")" ]; then
+                echo "error: $tag ($arch) was built from tree $tree, not this commit's" >&2
+                exit 1
+              fi
+              echo "$arch=$ref" >> "$GITHUB_OUTPUT"
+            done
+            exit 0
+          fi
+          echo "::notice::Cutting ${IMAGE}'s archives from a local build; they will not be signed or uploaded."
+          for arch in amd64 arm64; do
+            docker buildx build --load --quiet --platform "linux/$arch" --tag "local:$IMAGE-$arch"               --build-arg "AGENT_VERSION=$AGENT_VERSION"               --build-arg "SUPERVISOR_VERSION=$SUPERVISOR_VERSION"               "images/$IMAGE"
+            echo "$arch=local:$IMAGE-$arch" >> "$GITHUB_OUTPUT"
+          done
+      - name: Cut and check the archives
+        env:
+          AGENT_VERSION: ${{ steps.versions.outputs.agent_version }}
+          AMD64: ${{ steps.refs.outputs.amd64 }}
+          ARM64: ${{ steps.refs.outputs.arm64 }}
+        run: |
+          mkdir "$RUNNER_TEMP/release"
+          scripts/build-archives "$IMAGE" "$AGENT_VERSION" "$RUNNER_TEMP/probes" "$RUNNER_TEMP/release" "$AMD64" "$ARM64"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: unsigned-${{ matrix.image }}
+          overwrite: true
+          path: ${{ runner.temp }}/release
+          # Already compressed.
+          compression-level: 0
+          retention-days: 7

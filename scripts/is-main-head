@@ -1,0 +1,7 @@
+#!/usr/bin/env bash
+# Succeeds when the checked-out commit is main's current head, the only
+# commit anything is published from.
+set -euo pipefail
+
+head=$(git ls-remote origin refs/heads/main | cut -f1)
+[ "$(git rev-parse HEAD)" = "$head" ]

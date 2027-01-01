@@ -1,0 +1,20 @@
+#!/usr/bin/env bash
+# Usage: scripts/expect-failure <text> <command> [args...]
+#
+# A negative control: passes only when the command fails and says <text>. A
+# command that fails for another reason proves nothing, so that fails too.
+set -uo pipefail
+
+want="${1:?text}"
+shift
+if out=$("$@" 2>&1); then
+  echo "error: control passed when it had to fail: $*" >&2
+  printf '%s\n' "$out" >&2
+  exit 1
+fi
+if ! grep -qF -- "$want" <<<"$out"; then
+  echo "error: control failed, but not with '$want': $*" >&2
+  printf '%s\n' "$out" >&2
+  exit 1
+fi
+echo "control ok: $(grep -F -m1 -- "$want" <<<"$out")"

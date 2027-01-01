@@ -1,0 +1,207 @@
+package main
+
+import (
+	"archive/tar"
+	"bytes"
+	"compress/gzip"
+	"crypto/sha256"
+	"encoding/hex"
+	"fmt"
+	"io"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+)
+
+func TestBuildIDVector(t *testing.T) {
+	// The README gives this vector for other implementations. By hand:
+	//   printf 'linux/amd64 %064d\nlinux/arm64 %064d\n' 1 2 | sha256sum
+	const want = "86ffbc7b2ca88ca7f1f24fa70bd43535bd54bc45a1d0d0f5941b08db3c0ed731"
+	amd := indexPlatform{OS: "linux", Arch: "amd64", BinarySHA256: fmt.Sprintf("%064d", 1)}
+	arm := indexPlatform{OS: "linux", Arch: "arm64", BinarySHA256: fmt.Sprintf("%064d", 2)}
+	if got := buildID([]indexPlatform{amd, arm}); got != want {
+		t.Errorf("build id = %s, want %s", got, want)
+	}
+	if got := buildID([]indexPlatform{arm, amd}); got != want {
+		t.Errorf("build id depends on the order of its platforms: %s", got)
+	}
+	arm.BinarySHA256 = fmt.Sprintf("%064d", 3)
+	if got := buildID([]indexPlatform{amd, arm}); got == want {
+		t.Error("build id did not change with a binary")
+	}
+}
+
+var testManifest = manifest{AgentType: "otelcol", Version: "1.2.3", OS: "linux", Arch: "amd64"}
+
+// testBinary compresses about as a binary does, partly, so that the golden
+// hash depends on the compressor's choices.
+func testBinary() []byte {
+	var b bytes.Buffer
+	for i := range 20000 {
+		s := sha256.Sum256([]byte{byte(i), byte(i >> 8)})
+		fmt.Fprintf(&b, "symbol.%d\x00%s", i%97, s[:i%24])
+	}
+	return b.Bytes()
+}
+
+func packBytes(t *testing.T, binary []byte) []byte {
+	t.Helper()
+	var out bytes.Buffer
+	if err := pack(&out, "otelcol", testManifest, bytes.NewReader(binary), int64(len(binary))); err != nil {
+		t.Fatal(err)
+	}
+	return out.Bytes()
+}
+
+// An archive's key on the mirror is its hash. A Go release that compresses
+// differently gives every agent a new archive for the same binary, which is
+// allowed and never silent: update the hash in the change that moves Go.
+// Go 1.27.5 already differs from the 1.26.0 that go.mod names; to run this
+// with a newer Go installed, set GOTOOLCHAIN=go1.26.0.
+func TestPackGolden(t *testing.T) {
+	const want = "c1250b1341a5655b699c0d69b0faeae0fa8a720af272d623c11c4709e4600201"
+	sum := sha256.Sum256(packBytes(t, testBinary()))
+	if got := hex.EncodeToString(sum[:]); got != want {
+		t.Errorf("archive = %s, want %s", got, want)
+	}
+}
+
+func TestReadRoundTrip(t *testing.T) {
+	binary := testBinary()
+	archive := packBytes(t, binary)
+	c, err := read(bytes.NewReader(archive), "otelcol")
+	if err != nil {
+		t.Fatal(err)
+	}
+	bin, arc := sha256.Sum256(binary), sha256.Sum256(archive)
+	want := contents{hex.EncodeToString(arc[:]), int64(len(archive)), hex.EncodeToString(bin[:]), testManifest}
+	if c != want {
+		t.Errorf("read = %+v, want %+v", c, want)
+	}
+}
+
+func TestReadRefuses(t *testing.T) {
+	good := packBytes(t, testBinary())
+	flipped := bytes.Clone(good)
+	flipped[len(flipped)/2] ^= 1
+	tarOf := func(names ...string) []byte {
+		var b bytes.Buffer
+		gz := gzip.NewWriter(&b)
+		tw := tar.NewWriter(gz)
+		for _, n := range names {
+			_ = tw.WriteHeader(&tar.Header{Typeflag: tar.TypeReg, Name: n, Size: 2, ModTime: time.Unix(0, 0)})
+			_, _ = io.WriteString(tw, "{}")
+		}
+		_, _ = tw.Close(), gz.Close()
+		return b.Bytes()
+	}
+	for name, tc := range map[string]struct {
+		archive []byte
+		want    string
+	}{
+		"one byte flipped":     {flipped, "archive is damaged"},
+		"truncated":            {good[:len(good)-4], "archive is damaged"},
+		"another executable":   {tarOf(manifestName, "vector"), `"vector", want the file "otelcol"`},
+		"a third entry":        {tarOf(manifestName, "otelcol", "extra"), `extra entry "extra"`},
+		"no manifest in front": {tarOf("otelcol", manifestName), `want the file "manifest.json"`},
+	} {
+		if _, err := read(bytes.NewReader(tc.archive), "otelcol"); err == nil || !strings.Contains(err.Error(), tc.want) {
+			t.Errorf("%s: err = %v, want %q", name, err, tc.want)
+		}
+	}
+}
+
+// The test binary is itself an ELF file for this machine, so it stands in
+// for an agent of this architecture.
+func TestPackRefusesAnotherArchitecture(t *testing.T) {
+	self, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir := t.TempDir()
+	packed := 0
+	for _, p := range platforms {
+		err := run([]string{"pack", "-image", "vector", "-version", "1.2.3", "-arch", p.Arch, "-binary", self, "-dir", dir}, io.Discard)
+		if err == nil {
+			packed++
+		} else if !strings.Contains(err.Error(), "binary is for EM_") {
+			t.Errorf("%s: %v", p.Arch, err)
+		}
+	}
+	if packed != 1 {
+		t.Errorf("packed for %d architectures, want 1", packed)
+	}
+}
+
+func writeRelease(t *testing.T, dir, image string) {
+	t.Helper()
+	a, err := lookupAgent(image)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, p := range platforms {
+		m := manifest{a.AgentType, "1.2.3", p.OS, p.Arch}
+		var b bytes.Buffer
+		if err := pack(&b, a.executable(), m, strings.NewReader(p.Arch), int64(len(p.Arch))); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, stem(image, "1.2.3", p)+".tar.gz"), b.Bytes(), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+func TestIndex(t *testing.T) {
+	dir := t.TempDir()
+	writeRelease(t, dir, "refinery")
+	ix, err := buildIndex("refinery", "1.2.3", dir, "https://example.test")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i, p := range ix.Platforms {
+		if p.ComponentsURL != nil {
+			t.Errorf("refinery has no probe, but its index has a component list: %s", *p.ComponentsURL)
+		}
+		sum := sha256.Sum256([]byte(platforms[i].Arch))
+		if p.BinarySHA256 != hex.EncodeToString(sum[:]) {
+			t.Errorf("%s: binary hash is not of the packed bytes", p.Arch)
+		}
+		want := fmt.Sprintf("https://example.test/agents/sha256/%s/refinery_1.2.3_linux_%s.tar.gz", p.ArchiveSHA256, p.Arch)
+		if p.ArchiveURL != want || p.BundleURL != want+".sigstore.json" {
+			t.Errorf("urls = %s, %s; want %s", p.ArchiveURL, p.BundleURL, want)
+		}
+	}
+
+	// A platform's archive filed under the other's name.
+	from := filepath.Join(dir, "refinery_1.2.3_linux_amd64.tar.gz")
+	to := filepath.Join(dir, "refinery_1.2.3_linux_arm64.tar.gz")
+	if err := os.Rename(from, to); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := buildIndex("refinery", "1.2.3", dir, "x"); err == nil || !strings.Contains(err.Error(), "no such file") {
+		t.Errorf("missing platform: err = %v", err)
+	}
+	if _, err := readFor(to, agent{AgentType: "refinery", BinaryPath: "/refinery"}, "1.2.3", platforms[1]); err == nil || !strings.Contains(err.Error(), "manifest is") {
+		t.Errorf("swapped platform: err = %v", err)
+	}
+}
+
+func TestIndexNeedsAWholeComponentList(t *testing.T) {
+	dir := t.TempDir()
+	writeRelease(t, dir, "vector")
+	if _, err := buildIndex("vector", "1.2.3", dir, "x"); err == nil || !strings.Contains(err.Error(), "no such file") {
+		t.Errorf("no list: err = %v", err)
+	}
+	for body, ok := range map[string]bool{`{"sources":["file"]}`: true, `{"sources":[]}`: false, ``: false} {
+		for _, p := range platforms {
+			if err := os.WriteFile(filepath.Join(dir, stem("vector", "1.2.3", p)+".components.json"), []byte(body), 0o644); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if _, err := buildIndex("vector", "1.2.3", dir, "x"); (err == nil) != ok {
+			t.Errorf("list %q: err = %v", body, err)
+		}
+	}
+}
