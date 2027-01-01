@@ -112,6 +112,9 @@ jobs:
     uses: ./.github/workflows/build.yml
     with:
       ref: ${{ needs.bump.outputs.sha }}
+    secrets:
+      TIGRIS_AGENT_ARCHIVES_ACCESS_KEY: ${{ secrets.TIGRIS_AGENT_ARCHIVES_ACCESS_KEY }}
+      TIGRIS_AGENT_ARCHIVES_SECRET_KEY: ${{ secrets.TIGRIS_AGENT_ARCHIVES_SECRET_KEY }}
     permissions:
       contents: read
       packages: write

@@ -1,0 +1,15 @@
+#!/usr/bin/env bash
+# Usage: scripts/agent-binary <image-ref> <arch> <path> <dest>
+#
+# Copies one file out of an image for linux/<arch>, byte for byte, without
+# running anything from it. The reference must already be in the local Docker.
+set -euo pipefail
+
+ref="${1:?image}" arch="${2:?arch}" path="${3:?path}" dest="${4:?dest}"
+
+# The command is never run; an image with no default one needs some word.
+container=$(docker create --platform "linux/${arch}" "$ref" none)
+trap 'docker rm "$container" >/dev/null' EXIT
+# A stream rather than `docker cp <path> <dest>`, which would leave the
+# image's owner and mode on the file.
+docker cp --quiet "${container}:${path}" - | tar -xO > "$dest"

@@ -1,0 +1,22 @@
+#!/usr/bin/env bash
+# Usage: scripts/probe-agent <image-name> <image-ref> <arch> <dir>
+#
+# Records, for a native linux/<arch> image, the SHA-256 of its agent binary
+# (<arch>.sha256) and what that binary says it is built from
+# (<arch>.components). The command is the one the supervisor's adapter runs,
+# and its output is kept as it is. An agent with no probe gets no list.
+set -euo pipefail
+
+name="${1:?image name}" ref="${2:?image ref}" arch="${3:?arch}" dir="${4:?dir}"
+here=$(dirname "$0")
+agent=$(jq -e --arg name "$name" '.[$name]' "$here/../archives/agents.json")
+path=$(jq -r .binary_path <<<"$agent")
+mapfile -t probe < <(jq -r '.probe // [] | .[]' <<<"$agent")
+
+"$here/agent-binary" "$ref" "$arch" "$path" "$dir/binary"
+sha256sum < "$dir/binary" | cut -d' ' -f1 > "$dir/$arch.sha256"
+rm "$dir/binary"
+if [ "${#probe[@]}" -gt 0 ]; then
+  timeout 120 docker run --rm --network none --entrypoint "$path" "$ref" "${probe[@]}" \
+    > "$dir/$arch.components"
+fi

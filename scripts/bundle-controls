@@ -1,0 +1,35 @@
+#!/usr/bin/env bash
+# Usage: scripts/bundle-controls <file> <bundle> <trusted-root>
+#
+# Verifies a bundle, then shows that the same verification refuses a file
+# with one byte changed, another signer, another issuer, and a bundle whose
+# signature was replaced.
+set -euo pipefail
+
+here=$(dirname "$0")
+file="${1:?file}" bundle="${2:?bundle}" root="${3:?trusted root}"
+: "${IDENTITY:?}" "${ISSUER:?}"
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT
+
+"$here/verify-bundle" "$file" "$bundle" "$root"
+
+python3 -I - "$file" "$tmp/file" <<'PY'
+import sys
+data = bytearray(open(sys.argv[1], "rb").read())
+data[len(data) // 2] ^= 1
+open(sys.argv[2], "wb").write(data)
+PY
+"$here/expect-failure" 'invalid signature when validating' \
+  "$here/verify-bundle" "$tmp/file" "$bundle" "$root"
+
+IDENTITY="${IDENTITY}x" "$here/expect-failure" 'expected SAN value' \
+  "$here/verify-bundle" "$file" "$bundle" "$root"
+ISSUER="${ISSUER}x" "$here/expect-failure" 'expected issuer value' \
+  "$here/verify-bundle" "$file" "$bundle" "$root"
+
+# A well-formed signature by nobody: the transparency log entry no longer
+# matches it.
+jq -c '.messageSignature.signature = "MAYCAQECAQE="' "$bundle" > "$tmp/bundle"
+"$here/expect-failure" 'failed to verify log inclusion' \
+  "$here/verify-bundle" "$file" "$tmp/bundle" "$root"

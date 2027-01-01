@@ -5,6 +5,11 @@ name: build
 # published from main's head: after a push to main (a merged Renovate
 # bump, say), a manual run, or supervisor-release.yml calling in after it
 # has moved the supervisor pin. See the publish job's gate.
+#
+# For the images in archives/agents.json, every run also cuts the archives a
+# supervisor installs from, and checks them. Only a run of main's head signs
+# them and uploads them to the mirror. README.md, "Agent archives", has the
+# layout.
 
 on:
   pull_request:
@@ -17,9 +22,22 @@ on:
         description: Commit to build. Defaults to the triggering ref.
         type: string
         default: ''
+    secrets:
+      TIGRIS_AGENT_ARCHIVES_ACCESS_KEY:
+        required: false
+      TIGRIS_AGENT_ARCHIVES_SECRET_KEY:
+        required: false
 
 permissions:
   contents: read
+
+env:
+  # Who signs the archives and the platform manifests: this workflow on main,
+  # whichever event started it. A supervisor compares both strings whole.
+  IDENTITY: https://github.com/ampbase-io/telemetry-agent-images/.github/workflows/build.yml@refs/heads/main
+  ISSUER: https://token.actions.githubusercontent.com
+  # Where the mirror's bucket is served.
+  BASE_URL: https://ampbase.io/releases
 
 concurrency:
   group: build-${{ inputs.ref || github.ref }}
@@ -30,6 +48,7 @@ jobs:
     runs-on: ubuntu-24.04
     outputs:
       names: ${{ steps.list.outputs.names }}
+      archived: ${{ steps.list.outputs.archived }}
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
@@ -39,6 +58,7 @@ jobs:
           names=$(find images -mindepth 2 -maxdepth 2 -name Dockerfile -printf '%h\n' \
             | xargs -n1 basename | sort | jq -Rnc '[inputs]')
           echo "names=$names" >> "$GITHUB_OUTPUT"
+          echo "archived=$(jq -c keys archives/agents.json)" >> "$GITHUB_OUTPUT"
 
   test:
     needs: images
@@ -68,6 +88,37 @@ jobs:
           SMOKE_IMAGE: smoke:${{ matrix.image }}
           SMOKE_CASE: ${{ github.workspace }}/images/${{ matrix.image }}/smoke
         run: go test -count=1 -v ./...
+      # The archive tool's tests run here for both architectures: an archive
+      # has to come out the same on either. With the Go that cuts them, since
+      # the golden hash is that release's.
+      - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6
+        if: contains(fromJSON(needs.images.outputs.archived), matrix.image)
+        with:
+          go-version-file: archives/go.mod
+          cache: false
+      - name: Archive tests
+        if: contains(fromJSON(needs.images.outputs.archived), matrix.image)
+        working-directory: archives
+        run: go test -count=1 -v ./...
+      # Here because this is the job with a native runner for each
+      # architecture, and because it holds no credential: this runs the
+      # agent's own code.
+      - name: List components
+        if: contains(fromJSON(needs.images.outputs.archived), matrix.image)
+        env:
+          IMAGE: ${{ matrix.image }}
+        run: |
+          mkdir "$RUNNER_TEMP/probe"
+          scripts/probe-agent "$IMAGE" "smoke:$IMAGE" "$(go env GOARCH)" "$RUNNER_TEMP/probe"
+          head -c 600 "$RUNNER_TEMP/probe"/*
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        if: contains(fromJSON(needs.images.outputs.archived), matrix.image)
+        with:
+          name: probe-${{ matrix.image }}-${{ matrix.runner }}
+          # For a re-run, which finds its first attempt's artifact.
+          overwrite: true
+          path: ${{ runner.temp }}/probe
+          retention-days: 7
 
   publish:
     needs: [images, test]
@@ -110,9 +161,9 @@ jobs:
         run: |
           # Only main's current head publishes. This turns a manual run on
           # a branch into a dry run, and lets an older commit's run, queued
-          # behind a newer one, stand down.
-          head=$(git ls-remote origin refs/heads/main | cut -f1)
-          if [ "$(git rev-parse HEAD)" != "$head" ]; then
+          # behind a newer one, stand down. A lookup that fails fails the job.
+          is_head=$(scripts/is-main-head)
+          if [ "$is_head" != true ]; then
             echo "::notice::$(git rev-parse --short HEAD) is not main's head; not publishing."
             echo "publish=false" >> "$GITHUB_OUTPUT"
             exit 0
@@ -162,7 +213,7 @@ jobs:
             AGENT_VERSION=${{ steps.versions.outputs.agent_version }}
             SUPERVISOR_VERSION=${{ steps.versions.outputs.supervisor_version }}
       - uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
-        if: steps.gate.outputs.publish == 'true'
+        if: steps.gate.outputs.tree != ''
       - name: Sign
         if: steps.gate.outputs.publish == 'true'
         env:
@@ -174,3 +225,225 @@ jobs:
           subject-name: ${{ env.REPOSITORY }}
           subject-digest: ${{ steps.build.outputs.digest }}
           push-to-registry: true
+      # Not conditional on this run having published: it signs only what is
+      # unsigned, so a run on main's head also signs the platforms of an image
+      # published before, or by a run that failed here. It does not sign the
+      # index: a run that failed between the push and Sign leaves that
+      # unsigned, and a re-run stands down above. The gate sets `tree` only on
+      # main's head.
+      - name: Sign each platform
+        if: steps.gate.outputs.tree != '' && contains(fromJSON(needs.images.outputs.archived), matrix.image)
+        env:
+          TAG: ${{ steps.versions.outputs.agent_version }}-ampbase${{ steps.versions.outputs.supervisor_version }}
+        run: scripts/sign-platforms "$REPOSITORY" "$TAG"
+
+  # Cuts the archives and checks them, signing nothing and uploading nothing.
+  # On main's head they come from the published image; anywhere else from a
+  # local build, which is how a pull request runs every check but the ones on
+  # a signature made here.
+  #
+  # It waits for publish but not for its success, which covers every image: a
+  # Fluent Bit failure must not hold the others back. An image that was not
+  # published fails its own job here, on the source tree check.
+  archives:
+    needs: [images, test, publish]
+    if: ${{ !cancelled() && needs.test.result == 'success' }}
+    strategy:
+      fail-fast: false
+      matrix:
+        image: ${{ fromJSON(needs.images.outputs.archived) }}
+    runs-on: ubuntu-24.04
+    env:
+      IMAGE: ${{ matrix.image }}
+      REPOSITORY: ghcr.io/ampbase-io/${{ matrix.image }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          ref: ${{ inputs.ref }}
+      - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6
+        with:
+          go-version-file: archives/go.mod
+          cache: false
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4
+      - id: versions
+        run: scripts/image-versions "images/$IMAGE" >> "$GITHUB_OUTPUT"
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          pattern: probe-${{ matrix.image }}-*
+          path: ${{ runner.temp }}/probes
+          merge-multiple: true
+      - name: Get both platforms' images
+        id: refs
+        env:
+          PUBLISHES: ${{ github.event_name != 'pull_request' && github.ref == 'refs/heads/main' }}
+          AGENT_VERSION: ${{ steps.versions.outputs.agent_version }}
+          SUPERVISOR_VERSION: ${{ steps.versions.outputs.supervisor_version }}
+        run: |
+          is_head=false
+          if [ "$PUBLISHES" = true ]; then
+            is_head=$(scripts/is-main-head)
+          fi
+          echo "is_head=$is_head" >> "$GITHUB_OUTPUT"
+          if [ "$is_head" = true ]; then
+            tag="${REPOSITORY}:${AGENT_VERSION}-ampbase${SUPERVISOR_VERSION}"
+            index=$(docker buildx imagetools inspect --raw "$tag")
+            for arch in amd64 arm64; do
+              digest=$(jq -er --arg arch "$arch"                 '.manifests[] | select(.platform.os == "linux" and .platform.architecture == $arch) | .digest' <<<"$index")
+              ref="${REPOSITORY}@${digest}"
+              docker pull --quiet --platform "linux/$arch" "$ref"
+              tree=$(docker image inspect "$ref" --format '{{index .Config.Labels "io.ampbase.source.tree"}}')
+              if [ "$tree" != "$(git rev-parse "HEAD:images/$IMAGE")" ]; then
+                echo "error: $tag ($arch) was built from tree $tree, not this commit's" >&2
+                exit 1
+              fi
+              echo "$arch=$ref" >> "$GITHUB_OUTPUT"
+            done
+            exit 0
+          fi
+          echo "::notice::Cutting ${IMAGE}'s archives from a local build; they will not be signed or uploaded."
+          for arch in amd64 arm64; do
+            docker buildx build --load --quiet --platform "linux/$arch" --tag "local:$IMAGE-$arch"               --build-arg "AGENT_VERSION=$AGENT_VERSION"               --build-arg "SUPERVISOR_VERSION=$SUPERVISOR_VERSION"               "images/$IMAGE"
+            echo "$arch=local:$IMAGE-$arch" >> "$GITHUB_OUTPUT"
+          done
+      - name: Cut and check the archives
+        env:
+          AGENT_VERSION: ${{ steps.versions.outputs.agent_version }}
+          AMD64: ${{ steps.refs.outputs.amd64 }}
+          ARM64: ${{ steps.refs.outputs.arm64 }}
+        run: |
+          mkdir "$RUNNER_TEMP/release"
+          scripts/build-archives "$IMAGE" "$AGENT_VERSION" "$RUNNER_TEMP/probes" "$RUNNER_TEMP/release" "$AMD64" "$ARM64"
+      - name: The mirror job refuses archives from a local build
+        if: steps.refs.outputs.is_head != 'true'
+        run: |
+          scripts/expect-failure 'not cut from the published image' \
+            scripts/check-sources "$RUNNER_TEMP/release" "$REPOSITORY"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: unsigned-${{ matrix.image }}
+          overwrite: true
+          path: ${{ runner.temp }}/release
+          # Already compressed.
+          compression-level: 0
+          retention-days: 7
+
+  # The signature checks and the upload, run on a file another project signed
+  # and on an S3 server in a container, so that a pull request runs them too.
+  mirror-test:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          ref: ${{ inputs.ref }}
+      - uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
+      - run: cosign trusted-root create --with-default-services --out "$RUNNER_TEMP/root.json"
+      - name: Verify a bundle offline
+        env:
+          IDENTITY: keyless@projectsigstore.iam.gserviceaccount.com
+          ISSUER: https://accounts.google.com
+          SIGNED: archives/testdata/cosign_checksums.txt
+        run: scripts/bundle-controls "$SIGNED" "$SIGNED.sigstore.json" "$RUNNER_TEMP/root.json"
+      - name: Upload to a local S3 server
+        run: scripts/mirror-test "$RUNNER_TEMP/root.json"
+
+  # Signs what the archives job cut and uploads it. Its own job because it
+  # holds the signing identity and the mirror's credentials, and so runs no
+  # agent and builds no image.
+  #
+  # It signs all three agents or none. An artifact outlives the attempt that
+  # made it, so finding one does not show that the latest attempt passed; only
+  # the job's result does, and that covers every agent. One agent's failure
+  # therefore holds the others back until a re-run of the failed jobs passes.
+  mirror:
+    needs: [images, archives, mirror-test]
+    if: >-
+      !cancelled() && needs.archives.result == 'success' && needs.mirror-test.result == 'success' &&
+      github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+    strategy:
+      fail-fast: false
+      matrix:
+        image: ${{ fromJSON(needs.images.outputs.archived) }}
+    runs-on: ubuntu-24.04
+    # The environment holds the mirror's credentials and admits only main, so
+    # a workflow edited on another branch cannot read them.
+    environment: agent-archives
+    # One at a time for each image, and only for main's head, as for publish:
+    # an older run must not put a version's index back.
+    concurrency:
+      group: mirror-${{ matrix.image }}
+      cancel-in-progress: false
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          ref: ${{ inputs.ref }}
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: unsigned-${{ matrix.image }}
+          path: ${{ runner.temp }}/release
+      # A step of its own, so that no step of a commit that is not main's
+      # head is given the mirror's credentials.
+      - name: Stand down unless this is main's head
+        id: head
+        run: |
+          is_head=$(scripts/is-main-head)
+          echo "is_head=$is_head" >> "$GITHUB_OUTPUT"
+          if [ "$is_head" != true ]; then
+            echo "::notice::$(git rev-parse --short HEAD) is not main's head; not signing."
+          fi
+      # What the archives job recorded, not a second guess at what it did. The
+      # record is not bound to the archives' hashes: both came in the one
+      # artifact, which only this run can write.
+      - name: Require archives cut from the published image
+        if: steps.head.outputs.is_head == 'true'
+        run: scripts/check-sources "$RUNNER_TEMP/release" "ghcr.io/ampbase-io/${{ matrix.image }}"
+      - name: Decide whether to sign
+        id: gate
+        if: steps.head.outputs.is_head == 'true'
+        env:
+          ACCESS_KEY: ${{ secrets.TIGRIS_AGENT_ARCHIVES_ACCESS_KEY }}
+          SECRET_KEY: ${{ secrets.TIGRIS_AGENT_ARCHIVES_SECRET_KEY }}
+        run: |
+          if [ -z "$ACCESS_KEY" ] || [ -z "$SECRET_KEY" ]; then
+            echo "::warning::The mirror's credentials are not set. The signed archives are attached to this run and not uploaded."
+            echo "to=run" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          # The index is uploaded last and is the same for the same
+          # binaries, so a mirror that serves this one holds all it names. A
+          # supervisor release, which moves no agent, usually ends here.
+          index="$RUNNER_TEMP/release/index.json"
+          url="$BASE_URL/agents/$(jq -r '"\(.agent)/\(.version)"' "$index")/index.json"
+          if curl -fsS "$url" | cmp -s - "$index"; then
+            echo "::notice::$url already names these archives; nothing to do."
+            exit 0
+          fi
+          echo "to=mirror" >> "$GITHUB_OUTPUT"
+      - uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
+        if: steps.gate.outputs.to != ''
+      - name: Sign, and verify offline
+        if: steps.gate.outputs.to != ''
+        run: |
+          cosign trusted-root create --with-default-services --out "$RUNNER_TEMP/root.json"
+          for archive in "$RUNNER_TEMP"/release/*.tar.gz; do
+            cosign sign-blob --yes --bundle "$archive.sigstore.json" "$archive" >/dev/null
+            scripts/bundle-controls "$archive" "$archive.sigstore.json" "$RUNNER_TEMP/root.json"
+          done
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        if: steps.gate.outputs.to == 'run'
+        with:
+          name: archives-${{ matrix.image }}
+          overwrite: true
+          path: ${{ runner.temp }}/release
+          compression-level: 0
+      - name: Upload to the mirror
+        if: steps.gate.outputs.to == 'mirror'
+        env:
+          BUCKET: ampbase-supervisor-releases
+          AWS_ACCESS_KEY_ID: ${{ secrets.TIGRIS_AGENT_ARCHIVES_ACCESS_KEY }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.TIGRIS_AGENT_ARCHIVES_SECRET_KEY }}
+          AWS_ENDPOINT_URL_S3: https://fly.storage.tigris.dev
+          AWS_REGION: auto
+        run: scripts/mirror-archives "$RUNNER_TEMP/release" "$RUNNER_TEMP/root.json"

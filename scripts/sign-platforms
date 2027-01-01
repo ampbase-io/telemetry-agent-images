@@ -1,0 +1,41 @@
+#!/usr/bin/env bash
+# Usage: scripts/sign-platforms <repository> <tag>
+#
+# Signs each platform's manifest under a published tag. `cosign sign` on the
+# index leaves them unsigned, and a verifier that starts from one platform's
+# digest then finds no signature. One that is already signed is left alone,
+# so a re-run after a failure signs only what is missing.
+#
+# Not `cosign sign --recursive`: it also signs the index's attestation
+# manifests, which are not images.
+set -euo pipefail
+
+repository="${1:?repository}" tag="${2:?tag}"
+: "${IDENTITY:?}" "${ISSUER:?}"
+
+verify() {
+  cosign verify "$1" --output text \
+    --certificate-identity "$IDENTITY" --certificate-oidc-issuer "$ISSUER"
+}
+
+digests=$(docker buildx imagetools inspect --raw "${repository}:${tag}" \
+  | jq -r '.manifests[] | select(.platform.os == "linux") | .digest')
+if [ "$(wc -l <<<"$digests")" != 2 ]; then
+  echo "error: ${repository}:${tag} should have two platforms, has: ${digests}" >&2
+  exit 1
+fi
+
+for digest in $digests; do
+  ref="${repository}@${digest}"
+  if verify "$ref" >/dev/null 2>&1; then
+    echo "${ref} is already signed"
+    continue
+  fi
+  cosign sign --yes "$ref"
+  verify "$ref"
+done
+
+IDENTITY="${IDENTITY}x"
+export -f verify
+export IDENTITY ISSUER
+"$(dirname "$0")/expect-failure" 'expected SAN value' bash -c 'verify "$1"' _ "$ref"

@@ -1,0 +1,19 @@
+#!/usr/bin/env bash
+# Usage: scripts/check-sources <dir> <repository>
+#
+# Fails unless <dir>/sources.json says every archive in <dir>/index.json was
+# cut from, and compared with, an image published in <repository>, by digest.
+# A release cut from a local build is never signed.
+set -euo pipefail
+
+dir="${1:?dir}" repository="${2:?repository}"
+jq -e --arg repository "$repository" --slurpfile index "$dir/index.json" '
+  . as $sources
+  | [$index[0].platforms[] | "\(.os)/\(.arch)"]
+  | length > 0 and all(.[]; ($sources[.] // "")
+      | startswith($repository + "@sha256:") and test("@sha256:[0-9a-f]{64}$"))
+' "$dir/sources.json" >/dev/null || {
+  echo "error: not cut from the published image:" >&2
+  cat "$dir/sources.json" >&2
+  exit 1
+}
