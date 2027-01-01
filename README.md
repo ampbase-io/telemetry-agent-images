@@ -252,9 +252,11 @@ create --with-default-services --out <file>` writes that file.
 
 ### When a run fails
 
-Each agent is signed and uploaded on its own, so one agent's failure does
-not hold back the others, and a re-run finishes what is missing. One gap is
-known: if publishing an image fails after the push and before its index is
+Archives are signed for all three agents or for none: if one agent's fail
+their checks, none is signed or uploaded until a re-run of the failed jobs
+passes. After that each is uploaded on its own, and a re-run finishes what
+is missing. Fluent Bit has no archive, so its failure to publish holds back
+none. One gap is known: if publishing an image fails after the push and before its index is
 signed, a re-run takes the image as published and never signs that index.
 Its platform manifests and its archives are still signed.
 

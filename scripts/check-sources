@@ -7,10 +7,6 @@
 set -euo pipefail
 
 dir="${1:?dir}" repository="${2:?repository}"
-if ! [ -f "$dir/index.json" ] || ! [ -f "$dir/sources.json" ]; then
-  echo "error: no checked archives were handed over" >&2
-  exit 1
-fi
 jq -e --arg repository "$repository" --slurpfile index "$dir/index.json" '
   . as $sources
   | [$index[0].platforms[] | "\(.os)/\(.arch)"]
