@@ -10,6 +10,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -33,7 +34,9 @@ func TestBuildIDVector(t *testing.T) {
 	}
 }
 
-var testManifest = manifest{AgentType: "otelcol", Version: "1.2.3", OS: "linux", Arch: "amd64"}
+var testFiles = []string{"otelcol", licenseName, noticeName}
+
+var testManifest = manifest{AgentType: "otelcol", Version: "1.2.3", OS: "linux", Arch: "amd64", Files: testFiles}
 
 // testBinary compresses about as a binary does, partly, so that the golden
 // hash depends on the compressor's choices.
@@ -46,12 +49,10 @@ func testBinary() []byte {
 	return b.Bytes()
 }
 
-var testLicense = []byte("Do as you like.\n")
-
 func packBytes(t *testing.T, binary []byte) []byte {
 	t.Helper()
 	var out bytes.Buffer
-	if err := pack(&out, "otelcol", testManifest, bytes.NewReader(binary), int64(len(binary)), testLicense); err != nil {
+	if err := pack(&out, testManifest, entryOf(binary), entryOf(testLicense), entryOf(testNotice)); err != nil {
 		t.Fatal(err)
 	}
 	return out.Bytes()
@@ -63,7 +64,7 @@ func packBytes(t *testing.T, binary []byte) []byte {
 // Go 1.27.5 already differs from the 1.26.0 that go.mod names; to run this
 // with a newer Go installed, set GOTOOLCHAIN=go1.26.0.
 func TestPackGolden(t *testing.T) {
-	const want = "e9b0f85c7a547e1c5200c18dfe2b7462a5c464895f987838b9b413549cdc5d72"
+	const want = "82afab181b8b5bc89e93348141557e623a504766f1a85a8c82cbca6a4f4e315f"
 	sum := sha256.Sum256(packBytes(t, testBinary()))
 	if got := hex.EncodeToString(sum[:]); got != want {
 		t.Errorf("archive = %s, want %s", got, want)
@@ -73,13 +74,13 @@ func TestPackGolden(t *testing.T) {
 func TestReadRoundTrip(t *testing.T) {
 	binary := testBinary()
 	archive := packBytes(t, binary)
-	c, err := read(bytes.NewReader(archive), "otelcol")
+	c, err := read(bytes.NewReader(archive), testFiles)
 	if err != nil {
 		t.Fatal(err)
 	}
-	bin, arc, lic := sha256.Sum256(binary), sha256.Sum256(archive), sha256.Sum256(testLicense)
-	want := contents{hex.EncodeToString(arc[:]), int64(len(archive)), hex.EncodeToString(bin[:]), hex.EncodeToString(lic[:]), testManifest}
-	if c != want {
+	want := contents{sum(archive), int64(len(archive)), map[string]string{
+		"otelcol": sum(binary), licenseName: sum(testLicense), noticeName: sum(testNotice)}, testManifest}
+	if !reflect.DeepEqual(c, want) {
 		t.Errorf("read = %+v, want %+v", c, want)
 	}
 }
@@ -88,13 +89,19 @@ func TestReadRefuses(t *testing.T) {
 	good := packBytes(t, testBinary())
 	flipped := bytes.Clone(good)
 	flipped[len(flipped)/2] ^= 1
+	// An archive of these entries, whose manifest lists testFiles whatever it
+	// holds.
 	tarOf := func(names ...string) []byte {
+		head, err := testManifest.encode()
+		if err != nil {
+			t.Fatal(err)
+		}
 		var b bytes.Buffer
 		gz := gzip.NewWriter(&b)
 		tw := tar.NewWriter(gz)
 		for _, n := range names {
-			_ = tw.WriteHeader(&tar.Header{Typeflag: tar.TypeReg, Name: n, Size: 2, ModTime: time.Unix(0, 0)})
-			_, _ = io.WriteString(tw, "{}")
+			_ = tw.WriteHeader(&tar.Header{Typeflag: tar.TypeReg, Name: n, Size: int64(len(head)), ModTime: time.Unix(0, 0)})
+			_, _ = tw.Write(head)
 		}
 		_, _ = tw.Close(), gz.Close()
 		return b.Bytes()
@@ -106,12 +113,13 @@ func TestReadRefuses(t *testing.T) {
 		"one byte flipped":     {flipped, "archive is damaged"},
 		"truncated":            {good[:len(good)-4], "archive is damaged"},
 		"another executable":   {tarOf(manifestName, "vector"), `"vector", want the file "otelcol"`},
-		"no licence":           {tarOf(manifestName, "otelcol"), "entry 2: EOF"},
-		"licence misnamed":     {tarOf(manifestName, "otelcol", "LICENCE"), `"LICENCE", want the file "LICENSE"`},
-		"a fourth entry":       {tarOf(manifestName, "otelcol", licenseName, "extra"), `extra entry "extra"`},
+		"no licence":           {tarOf(manifestName, "otelcol", noticeName), `"NOTICE", want the file "LICENSE"`},
+		"no notice":            {tarOf(manifestName, "otelcol", licenseName), "entry 3: EOF"},
+		"notice first":         {tarOf(manifestName, "otelcol", noticeName, licenseName), `"NOTICE", want the file "LICENSE"`},
+		"a fifth entry":        {tarOf(manifestName, "otelcol", licenseName, noticeName, "extra"), `extra entry "extra"`},
 		"no manifest in front": {tarOf("otelcol", manifestName), `want the file "manifest.json"`},
 	} {
-		if _, err := read(bytes.NewReader(tc.archive), "otelcol"); err == nil || !strings.Contains(err.Error(), tc.want) {
+		if _, err := read(bytes.NewReader(tc.archive), testFiles); err == nil || !strings.Contains(err.Error(), tc.want) {
 			t.Errorf("%s: err = %v, want %q", name, err, tc.want)
 		}
 	}
@@ -125,13 +133,16 @@ func TestPackRefusesAnotherArchitecture(t *testing.T) {
 		t.Fatal(err)
 	}
 	dir := t.TempDir()
-	license := filepath.Join(dir, "LICENSE")
-	if err := os.WriteFile(license, upstreamLicense(t, "vector"), 0o644); err != nil {
-		t.Fatal(err)
+	pinTestDocuments(t)
+	license, notice := filepath.Join(dir, licenseName), filepath.Join(dir, noticeName)
+	for path, body := range map[string][]byte{license: testLicense, notice: testNotice} {
+		if err := os.WriteFile(path, body, 0o644); err != nil {
+			t.Fatal(err)
+		}
 	}
 	packed := 0
 	for _, p := range platforms {
-		err := run([]string{"pack", "-image", "vector", "-version", "1.2.3", "-arch", p.Arch, "-binary", self, "-license", license, "-dir", dir}, io.Discard)
+		err := run([]string{"pack", "-image", "vector", "-version", "1.2.3", "-arch", p.Arch, "-binary", self, "-license", license, "-notice", notice, "-dir", dir}, io.Discard)
 		if err == nil {
 			packed++
 		} else if !strings.Contains(err.Error(), "binary is for EM_") {
@@ -145,14 +156,14 @@ func TestPackRefusesAnotherArchitecture(t *testing.T) {
 
 func writeRelease(t *testing.T, dir, image string) {
 	t.Helper()
+	pinTestDocuments(t)
 	a, err := lookupAgent(image)
 	if err != nil {
 		t.Fatal(err)
 	}
 	for _, p := range platforms {
-		m := manifest{a.AgentType, "1.2.3", p.OS, p.Arch}
 		var b bytes.Buffer
-		if err := pack(&b, a.executable(), m, strings.NewReader(p.Arch), int64(len(p.Arch)), upstreamLicense(t, image)); err != nil {
+		if err := pack(&b, a.manifest("1.2.3", p), entryOf([]byte(p.Arch)), entryOf(testLicense), entryOf(testNotice)); err != nil {
 			t.Fatal(err)
 		}
 		if err := os.WriteFile(filepath.Join(dir, stem(image, "1.2.3", p)+".tar.gz"), b.Bytes(), 0o644); err != nil {
@@ -191,7 +202,7 @@ func TestIndex(t *testing.T) {
 	if _, err := buildIndex("refinery", "1.2.3", dir, "x"); err == nil || !strings.Contains(err.Error(), "no such file") {
 		t.Errorf("missing platform: err = %v", err)
 	}
-	if _, err := readFor(to, agent{AgentType: "refinery", BinaryPath: "/refinery"}, "1.2.3", platforms[1]); err == nil || !strings.Contains(err.Error(), "manifest is") {
+	if _, err := readFor(to, agent{AgentType: "refinery", BinaryPath: "/refinery", Notice: document{"r", sum(testNotice)}}, "1.2.3", platforms[1]); err == nil || !strings.Contains(err.Error(), "manifest is") {
 		t.Errorf("swapped platform: err = %v", err)
 	}
 }
@@ -202,7 +213,7 @@ func TestAgentsSayWhetherTheyListComponents(t *testing.T) {
 			t.Error(err)
 		}
 	}
-	license := `"license_repo":"r","license_sha256":"` + strings.Repeat("0", 64) + `"`
+	license := `"license":{"repo":"r","sha256":"` + strings.Repeat("0", 64) + `"},"notice":{"repo":"r","sha256":"none"}`
 	for body, ok := range map[string]bool{
 		``:                                     false,
 		`,"components":"listed"`:               false,
@@ -217,8 +228,19 @@ func TestAgentsSayWhetherTheyListComponents(t *testing.T) {
 			t.Errorf("%s: err = %v", body, err)
 		}
 	}
-	if _, err := lookupAgentIn([]byte(`{"a":{"components":"not_applicable"}}`), "a"); err == nil {
-		t.Error("an agent with no pinned licence was accepted")
+	pin := strings.Repeat("0", 64)
+	for body, ok := range map[string]bool{
+		`"license":{"repo":"r","sha256":"PIN"},"notice":{"repo":"r","sha256":"PIN"}`:  true,
+		`"license":{"repo":"r","sha256":"PIN"},"notice":{"repo":"r","sha256":"none"}`: true,
+		`"license":{"repo":"r","sha256":"PIN"}`:                                       false,
+		`"license":{"repo":"r","sha256":"PIN"},"notice":{"repo":"r"}`:                 false,
+		`"license":{"repo":"r","sha256":"none"},"notice":{"repo":"r","sha256":"PIN"}`: false,
+		`"notice":{"repo":"r","sha256":"PIN"}`:                                        false,
+	} {
+		table := `{"a":{"components":"not_applicable",` + strings.ReplaceAll(body, "PIN", pin) + `}}`
+		if _, err := lookupAgentIn([]byte(table), "a"); (err == nil) != ok {
+			t.Errorf("%s: err = %v", body, err)
+		}
 	}
 }
 

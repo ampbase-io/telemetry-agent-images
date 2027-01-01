@@ -135,19 +135,21 @@ archive. This repo cuts one from each platform's image of the collector,
 Vector and Refinery. Fluent Bit has none: its binary does not run without
 the libraries in its image.
 
-The archive is a tar.gz of exactly three files, in this order:
+The archive is a tar.gz of these files, in this order, and nothing else:
 
-- `manifest.json`: `{"agent_type":…,"version":…,"os":…,"arch":…}`.
+- `manifest.json`: `{"agent_type":…,"version":…,"os":…,"arch":…,"files":[…]}`.
   `version` is the image's `io.ampbase.agent.version` label. The signing
-  identity names no version, so this file is what ties one to the binary.
+  identity names no version, so this file is what ties one to
+  the binary. `files` names every other entry, in order.
 - the executable, byte for byte the one in the image.
-- `LICENSE`, upstream's own, for every agent under that name.
+- `LICENSE`, upstream's own.
+- `NOTICE`, upstream's own, for an agent whose project publishes one.
 
-| Agent | `agent_type` | Executable |
+| Agent | `agent_type` | `files` |
 |---|---|---|
-| `otelcol-contrib` | `otelcol` | `otelcol` (not `otelcol-contrib`) |
-| `vector` | `vector` | `vector` |
-| `refinery` | `refinery` | `refinery` |
+| `otelcol-contrib` | `otelcol` | `otelcol` (not `otelcol-contrib`), `LICENSE`, `NOTICE` |
+| `vector` | `vector` | `vector`, `LICENSE`, `NOTICE` |
+| `refinery` | `refinery` | `refinery`, `LICENSE`, `NOTICE` |
 
 The same binary always gives the same archive, so a supervisor release,
 which changes every image and no agent, changes no archive. That holds for
@@ -156,22 +158,27 @@ compressor's output moves.
 
 ### Licences
 
-No upstream image ships its agent's `LICENSE`, so it is taken from the
-repository the image is released from, at the version's tag:
+No upstream image ships its agent's `LICENSE` or `NOTICE`, so both are taken
+from the project's repository at the version's tag:
 
-| Agent | Repository |
-|---|---|
-| `otelcol-contrib` | `open-telemetry/opentelemetry-collector-releases` |
-| `vector` | `vectordotdev/vector` |
-| `refinery` | `honeycombio/refinery` |
+| Agent | `LICENSE` | `NOTICE` |
+|---|---|---|
+| `otelcol-contrib` | `open-telemetry/opentelemetry-collector-releases` | `open-telemetry/opentelemetry-collector-contrib` |
+| `vector` | `vectordotdev/vector` | the same |
+| `refinery` | `honeycombio/refinery` | the same |
 
-`archives/agents.json` pins the file's SHA-256. If a new version changes it,
-the build fails until someone has read the new text and updated the hash.
+The collector is built and released by the first repository, from components
+that nearly all live in the second. At v0.167.0 the two have the same
+`LICENSE`, byte for byte, and only the second has a `NOTICE`.
 
-`LICENSE` is the project's own licence and nothing more. Each binary also
-contains many third-party modules, the contrib collector most of all, under
-licences of their own. The archive does not list those or carry their texts,
-and it does not carry the `NOTICE` files some of these projects publish.
+`archives/agents.json` pins each file's SHA-256 and says which agents have a
+`NOTICE`. If a new version changes a file, or a `NOTICE` appears or goes away,
+the build fails until someone has read it and updated the table.
+
+These are the project's own licence and notice and nothing more. Each binary
+also contains many third-party modules, the contrib collector most of all,
+under licences of their own. The archive does not list those modules or carry
+their texts.
 
 ### Layout
 
@@ -255,11 +262,12 @@ config needs some component. It says nothing about whether to trust one.
 
 The signature says who built an archive and not which one it is: every
 agent, version and platform has the same signer. After the signature, a
-verifier must compare all four fields of `manifest.json` with what it was
-offered, `agent_type`, `version`, `os` and `arch`, and refuse on any
-difference. Without that, an older version or another agent's archive
-offered under this one's name passes. It should also accept those three
-files in that order and nothing else.
+verifier must compare `agent_type`, `version`, `os` and `arch` in
+`manifest.json` with what it was offered, and refuse on any difference. Without that, an older version or another agent's archive
+offered under this one's name passes. It must also check that the archive
+holds exactly the entries `files` lists, in that order, and that the first is
+the executable it expects. `files` is under the signature, so a verifier needs
+no list of which agents have a `NOTICE`.
 
 ```sh
 cosign verify-blob otelcol-contrib_0.162.0_linux_amd64.tar.gz \
@@ -322,7 +330,8 @@ Each image is a directory under `images/` holding:
   delivered under that config-map key (Refinery's).
 
 To publish archives for it too, add it to `archives/agents.json`, with
-its upstream repository and the SHA-256 of that repository's `LICENSE`, and
+where its `LICENSE` and `NOTICE` come from and their SHA-256s (`none` for a
+project with no `NOTICE`), and
 `components` set to `listed` and the command the supervisor's adapter runs
 to list them, or to `not_applicable` if it has no build-time ones. Its
 binary must run on its own, with no library from the image.

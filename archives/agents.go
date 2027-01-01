@@ -5,6 +5,7 @@ package main
 
 import (
 	_ "embed"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"path"
@@ -25,12 +26,10 @@ type agent struct {
 	// BinaryPath is where the image keeps the binary. Its base name is the
 	// executable's name in the archive.
 	BinaryPath string `json:"binary_path"`
-	// LicenseRepo is the GitHub repository the binary's image is released
-	// from. Its LICENSE at the version's tag goes in the archive, because none
-	// of these images carries its own. LicenseSHA256 pins that file, so one
-	// that changes upstream fails the cut until someone has read it.
-	LicenseRepo   string `json:"license_repo"`
-	LicenseSHA256 string `json:"license_sha256"`
+	// License and Notice are upstream's files of those names. Every agent
+	// has a licence; Notice says none where upstream publishes no notice.
+	License document `json:"license"`
+	Notice  document `json:"notice"`
 	// Components is the index's components.status: listed, or not_applicable
 	// for an agent type with no build-time components. It is written out, not
 	// inferred from a missing probe, so that an agent added without one fails.
@@ -40,11 +39,40 @@ type agent struct {
 	ProbeFormat string   `json:"probe_format"`
 }
 
+// document is a file in an upstream GitHub repository at a version's tag.
+// None of the images carries its agent's own, so scripts/fetch-legal takes
+// them from there. SHA256 pins the file, so one that changes upstream fails
+// the cut until someone has read it. noDocument says upstream has none, and
+// one that appears fails the cut too.
+type document struct {
+	Repo   string `json:"repo"`
+	SHA256 string `json:"sha256"`
+}
+
+const noDocument = "none"
+
+func (d document) pinned() bool {
+	_, err := hex.DecodeString(d.SHA256)
+	return d.Repo != "" && len(d.SHA256) == 64 && err == nil
+}
+
+// files names every entry of the agent's archive after the manifest, in order.
+func (a agent) files() []string {
+	f := []string{a.executable(), licenseName}
+	if a.Notice.pinned() {
+		f = append(f, noticeName)
+	}
+	return f
+}
+
 func (a agent) executable() string { return path.Base(a.BinaryPath) }
 
 func (a agent) validate() error {
-	if a.LicenseRepo == "" || len(a.LicenseSHA256) != 64 {
-		return fmt.Errorf("license_repo and license_sha256 are both required")
+	if !a.License.pinned() {
+		return fmt.Errorf("license needs a repo and a sha256")
+	}
+	if !a.Notice.pinned() && (a.Notice.Repo == "" || a.Notice.SHA256 != noDocument) {
+		return fmt.Errorf("notice needs a repo, and a sha256 or %q", noDocument)
 	}
 	hasProbe := len(a.Probe) > 0 && a.ProbeFormat != ""
 	switch {

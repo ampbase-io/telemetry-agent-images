@@ -78,7 +78,7 @@ func buildIndex(image, version, dir, baseURL string) (index, error) {
 		at := fmt.Sprintf("%s/agents/sha256/%s/%s", baseURL, c.archiveSHA256, name)
 		entry := indexPlatform{
 			OS: p.OS, Arch: p.Arch,
-			BinarySHA256:  c.binarySHA256,
+			BinarySHA256:  c.sha256[a.executable()],
 			ArchiveSHA256: c.archiveSHA256,
 			ArchiveSize:   c.archiveSize,
 			ArchiveURL:    at + ".tar.gz",

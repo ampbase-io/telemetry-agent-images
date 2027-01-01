@@ -13,7 +13,7 @@ import (
 )
 
 const usage = `usage:
-  archives pack  -image NAME -version V -arch ARCH -binary FILE -license FILE -dir DIR
+  archives pack  -image NAME -version V -arch ARCH -binary FILE -license FILE [-notice FILE] -dir DIR
   archives check -image NAME -version V -arch ARCH -binary FILE -dir DIR
   archives index -image NAME -version V -base-url URL -dir DIR
 
@@ -37,6 +37,7 @@ func run(args []string, stdout io.Writer) error {
 	arch := fs.String("arch", "", "GOARCH of the binary")
 	binary := fs.String("binary", "", "the agent binary, taken from the image")
 	license := fs.String("license", "", "upstream's LICENSE")
+	notice := fs.String("notice", "", "upstream's NOTICE, for an agent that has one")
 	dir := fs.String("dir", "", "directory holding the archives")
 	baseURL := fs.String("base-url", "", "URL the mirror is served at")
 	if err := fs.Parse(args[1:]); err != nil {
@@ -54,7 +55,7 @@ func run(args []string, stdout io.Writer) error {
 
 	switch args[0] {
 	case "pack":
-		return packFile(archive, a, *version, p, *binary, *license)
+		return packFile(archive, a, *version, p, *binary, *license, *notice)
 	case "check":
 		c, err := readFor(archive, a, *version, p)
 		if err != nil {
@@ -64,8 +65,8 @@ func run(args []string, stdout io.Writer) error {
 		if err != nil {
 			return err
 		}
-		if c.binarySHA256 != want {
-			return fmt.Errorf("binary hash mismatch: archive holds %s, image holds %s", c.binarySHA256, want)
+		if c.sha256[a.executable()] != want {
+			return fmt.Errorf("binary hash mismatch: archive holds %s, image holds %s", c.sha256[a.executable()], want)
 		}
 		fmt.Fprintf(stdout, "%s: binary %s matches the image\n", filepath.Base(archive), want)
 		return nil
@@ -84,13 +85,21 @@ func run(args []string, stdout io.Writer) error {
 	return errors.New(usage)
 }
 
-func packFile(dest string, a agent, version string, p platform, binary, license string) error {
-	lic, err := os.ReadFile(license)
+func packFile(dest string, a agent, version string, p platform, binary, license, notice string) error {
+	legal := []entry{}
+	lic, err := readPinned("LICENSE", license, a.License)
 	if err != nil {
-		return fmt.Errorf("licence: %w", err)
+		return err
 	}
-	if sum := sha256.Sum256(lic); hex.EncodeToString(sum[:]) != a.LicenseSHA256 {
-		return fmt.Errorf("licence hash mismatch: %s is %x, agents.json pins %s", license, sum, a.LicenseSHA256)
+	legal = append(legal, entryOf(lic))
+	if a.Notice.pinned() {
+		n, err := readPinned("NOTICE", notice, a.Notice)
+		if err != nil {
+			return err
+		}
+		legal = append(legal, entryOf(n))
+	} else if notice != "" {
+		return fmt.Errorf("unexpected NOTICE: agents.json says %s has none", a.AgentType)
 	}
 	in, err := os.Open(binary)
 	if err != nil {
@@ -108,8 +117,22 @@ func packFile(dest string, a agent, version string, p platform, binary, license 
 	if err != nil {
 		return err
 	}
-	m := manifest{AgentType: a.AgentType, Version: version, OS: p.OS, Arch: p.Arch}
-	return errors.Join(pack(out, a.executable(), m, in, st.Size(), lic), out.Close())
+	err = pack(out, a.manifest(version, p), append([]entry{{st.Size(), in}}, legal...)...)
+	return errors.Join(err, out.Close())
+}
+
+func readPinned(name, path string, d document) ([]byte, error) {
+	if path == "" {
+		return nil, fmt.Errorf("missing %s: agents.json pins one", name)
+	}
+	b, err := os.ReadFile(path)
+	if err != nil {
+		return nil, fmt.Errorf("missing %s: %w", name, err)
+	}
+	if sum := sha256.Sum256(b); hex.EncodeToString(sum[:]) != d.SHA256 {
+		return nil, fmt.Errorf("%s hash mismatch: %s is %x, agents.json pins %s", name, path, sum, d.SHA256)
+	}
+	return b, nil
 }
 
 func hashFile(path string) (string, error) {

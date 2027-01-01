@@ -12,12 +12,15 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"reflect"
+	"slices"
 	"time"
 )
 
 const (
 	manifestName = "manifest.json"
 	licenseName  = "LICENSE"
+	noticeName   = "NOTICE"
 )
 
 // manifest is the archive's record of what the binary is. It sits under the
@@ -28,6 +31,14 @@ type manifest struct {
 	Version   string `json:"version"`
 	OS        string `json:"os"`
 	Arch      string `json:"arch"`
+	// Files names every other entry, in order: the executable, LICENSE, and
+	// NOTICE for an agent that has one. A verifier accepts exactly these, and
+	// so needs no table of its own to know whether a NOTICE is missing.
+	Files []string `json:"files"`
+}
+
+func (a agent) manifest(version string, p platform) manifest {
+	return manifest{AgentType: a.AgentType, Version: version, OS: p.OS, Arch: p.Arch, Files: a.files()}
 }
 
 func (m manifest) encode() ([]byte, error) {
@@ -53,10 +64,22 @@ func checkMachine(binary io.ReaderAt, arch string) error {
 	return nil
 }
 
-// pack writes the archive. Nothing but the three files' bytes reaches the
-// output, so the same inputs give the same archive. The bytes also depend on
-// this Go release's compressor; TestPackGolden fails when that changes them.
-func pack(w io.Writer, executable string, m manifest, binary io.Reader, size int64, license []byte) error {
+// entry is the content of one of a manifest's files.
+type entry struct {
+	size int64
+	body io.Reader
+}
+
+func entryOf(b []byte) entry { return entry{int64(len(b)), bytes.NewReader(b)} }
+
+// pack writes the archive, one entry for each of m.Files. Nothing but the
+// manifest and those bytes reaches the output, so the same inputs give the
+// same archive. The bytes also depend on this Go release's compressor;
+// TestPackGolden fails when that changes them.
+func pack(w io.Writer, m manifest, entries ...entry) error {
+	if len(entries) != len(m.Files) {
+		return fmt.Errorf("%d files for the entries %q", len(entries), m.Files)
+	}
 	head, err := m.encode()
 	if err != nil {
 		return err
@@ -65,20 +88,16 @@ func pack(w io.Writer, executable string, m manifest, binary io.Reader, size int
 	tw := tar.NewWriter(gz)
 	// The manifest comes first so that a reader has it before unpacking
 	// several hundred megabytes.
-	for _, f := range []struct {
-		name string
-		mode int64
-		size int64
-		body io.Reader
-	}{
-		{manifestName, 0o644, int64(len(head)), bytes.NewReader(head)},
-		{executable, 0o755, size, binary},
-		{licenseName, 0o644, int64(len(license)), bytes.NewReader(license)},
-	} {
+	names := append([]string{manifestName}, m.Files...)
+	for i, f := range append([]entry{entryOf(head)}, entries...) {
+		mode := int64(0o644)
+		if i == 1 { // the executable
+			mode = 0o755
+		}
 		if err := tw.WriteHeader(&tar.Header{
 			Typeflag: tar.TypeReg,
-			Name:     f.name,
-			Mode:     f.mode,
+			Name:     names[i],
+			Mode:     mode,
 			Size:     f.size,
 			ModTime:  time.Unix(0, 0),
 			Format:   tar.FormatUSTAR,
@@ -96,16 +115,15 @@ func pack(w io.Writer, executable string, m manifest, binary io.Reader, size int
 type contents struct {
 	archiveSHA256 string
 	archiveSize   int64
-	binarySHA256  string
-	licenseSHA256 string
+	sha256        map[string]string // of each of the manifest's files
 	manifest      manifest
 }
 
-// read hashes an archive, and the executable and licence in it. It refuses one
-// that holds anything but the manifest, that executable and the licence, in
-// that order.
-func read(r io.Reader, executable string) (contents, error) {
-	var c contents
+// read hashes an archive and its files. It refuses one that holds anything but
+// the manifest and then exactly want, in that order, or whose manifest lists
+// other files than it holds.
+func read(r io.Reader, want []string) (contents, error) {
+	c := contents{sha256: map[string]string{}}
 	sum := sha256.New()
 	counted := &counter{w: sum}
 	tee := io.TeeReader(r, counted)
@@ -114,17 +132,20 @@ func read(r io.Reader, executable string) (contents, error) {
 		return c, fmt.Errorf("archive is damaged: %w", err)
 	}
 	tr := tar.NewReader(gz)
-	for i, want := range []string{manifestName, executable, licenseName} {
+	for i, name := range append([]string{manifestName}, want...) {
 		h, err := tr.Next()
 		if err != nil {
 			return c, fmt.Errorf("archive is damaged: entry %d: %w", i, err)
 		}
-		if h.Name != want || h.Typeflag != tar.TypeReg {
-			return c, fmt.Errorf("archive entry %d is %q, want the file %q", i, h.Name, want)
+		if h.Name != name || h.Typeflag != tar.TypeReg {
+			return c, fmt.Errorf("archive entry %d is %q, want the file %q", i, h.Name, name)
 		}
-		if want == manifestName {
+		if name == manifestName {
 			if err := json.NewDecoder(tr).Decode(&c.manifest); err != nil {
 				return c, fmt.Errorf("archive is damaged: %s: %w", manifestName, err)
+			}
+			if !slices.Equal(c.manifest.Files, want) {
+				return c, fmt.Errorf("manifest lists %q, want %q", c.manifest.Files, want)
 			}
 			continue
 		}
@@ -132,11 +153,7 @@ func read(r io.Reader, executable string) (contents, error) {
 		if _, err := io.Copy(file, tr); err != nil {
 			return c, fmt.Errorf("archive is damaged: %w", err)
 		}
-		if want == executable {
-			c.binarySHA256 = hex.EncodeToString(file.Sum(nil))
-		} else {
-			c.licenseSHA256 = hex.EncodeToString(file.Sum(nil))
-		}
+		c.sha256[name] = hex.EncodeToString(file.Sum(nil))
 	}
 	if h, err := tr.Next(); err == nil {
 		return c, fmt.Errorf("archive holds an extra entry %q", h.Name)
@@ -157,24 +174,26 @@ func read(r io.Reader, executable string) (contents, error) {
 }
 
 // readFor reads the archive at path and checks that its manifest names the
-// agent, version and platform it is filed under, and its licence the one
-// agents.json pins.
+// agent, version and platform it is filed under, and that
+// its licence and notice are the ones agents.json pins.
 func readFor(path string, a agent, version string, p platform) (contents, error) {
 	f, err := os.Open(path)
 	if err != nil {
 		return contents{}, err
 	}
 	defer f.Close()
-	c, err := read(f, a.executable())
+	c, err := read(f, a.files())
 	if err != nil {
 		return c, fmt.Errorf("%s: %w", path, err)
 	}
-	want := manifest{AgentType: a.AgentType, Version: version, OS: p.OS, Arch: p.Arch}
-	if c.manifest != want {
+	if want := a.manifest(version, p); !reflect.DeepEqual(c.manifest, want) {
 		return c, fmt.Errorf("%s: manifest is %+v, want %+v", path, c.manifest, want)
 	}
-	if c.licenseSHA256 != a.LicenseSHA256 {
-		return c, fmt.Errorf("%s: licence hash mismatch: archive holds %s, agents.json pins %s", path, c.licenseSHA256, a.LicenseSHA256)
+	if got := c.sha256[licenseName]; got != a.License.SHA256 {
+		return c, fmt.Errorf("%s: LICENSE hash mismatch: archive holds %s, agents.json pins %s", path, got, a.License.SHA256)
+	}
+	if got := c.sha256[noticeName]; a.Notice.pinned() && got != a.Notice.SHA256 {
+		return c, fmt.Errorf("%s: NOTICE hash mismatch: archive holds %s, agents.json pins %s", path, got, a.Notice.SHA256)
 	}
 	return c, nil
 }

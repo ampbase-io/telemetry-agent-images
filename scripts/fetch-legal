@@ -1,0 +1,64 @@
+#!/usr/bin/env bash
+# Usage: scripts/fetch-legal <image-name> <version> <dir> [agents.json]
+#
+# Writes upstream's LICENSE, and its NOTICE if the agent has one, to <dir>,
+# from the repositories agents.json names at the version's tag. `archives
+# pack` holds both to the hashes pinned there; a tag can move.
+#
+# Whether there is a NOTICE is what agents.json says, and this fails when
+# upstream disagrees, so that one appearing or going away is decided by a
+# person. The repository the LICENSE is from is checked too, where the NOTICE
+# is from another.
+set -euo pipefail
+
+name="${1:?image name}" version="${2:?version}" dir="${3:?dir}"
+table="${4:-$(dirname "$0")/../archives/agents.json}"
+agent=$(jq -e --arg name "$name" '.[$name]' "$table")
+license_repo=$(jq -er .license.repo <<<"$agent")
+notice_repo=$(jq -er .notice.repo <<<"$agent")
+notice_pin=$(jq -er .notice.sha256 <<<"$agent")
+tag="v${version#v}"
+
+# Prints the HTTP status: 200, or 404 when the file is not there. Anything
+# else settles nothing, and fails.
+get() {
+  local status
+  status=$(curl -sS --retry 5 -o "$3" -w '%{http_code}' \
+    "https://raw.githubusercontent.com/$1/$tag/$2")
+  if [ "$status" != 200 ] && [ "$status" != 404 ]; then
+    echo "error: $1 $tag $2: HTTP $status" >&2
+    return 1
+  fi
+  echo "$status"
+}
+
+# A tag that does not exist also answers 404, so LICENSE, which must be
+# there, is asked for first in every repository.
+for repo in "$license_repo" "$notice_repo"; do
+  [ "$repo" = "$license_repo" ] && dest="$dir/LICENSE" || dest=/dev/null
+  status=$(get "$repo" LICENSE "$dest")
+  if [ "$status" != 200 ]; then
+    echo "error: $repo has no LICENSE at $tag" >&2
+    exit 1
+  fi
+done
+
+status=$(get "$notice_repo" NOTICE "$dir/NOTICE")
+if [ "$notice_pin" = none ]; then
+  rm "$dir/NOTICE"
+  if [ "$status" = 200 ]; then
+    echo "error: $notice_repo publishes a NOTICE at $tag, and agents.json says it has none" >&2
+    exit 1
+  fi
+elif [ "$status" != 200 ]; then
+  echo "error: $notice_repo publishes no NOTICE at $tag, and agents.json pins one" >&2
+  exit 1
+fi
+if [ "$license_repo" != "$notice_repo" ]; then
+  status=$(get "$license_repo" NOTICE "$dir/other")
+  rm "$dir/other"
+  if [ "$status" = 200 ]; then
+    echo "error: $license_repo publishes a NOTICE at $tag as well as $notice_repo" >&2
+    exit 1
+  fi
+fi
