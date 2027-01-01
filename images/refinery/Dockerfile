@@ -16,7 +16,7 @@ FROM honeycombio/refinery:3.4.1@sha256:34da28eac1987da612f8c152570b22fc289ef9fb8
 
 # Writable directories for UID 10001. Runs on the build platform: it only
 # creates empty directories, so it needs no emulation for the other arch.
-FROM --platform=$BUILDPLATFORM alpine:3.22@sha256:5291449c3df73caf6ed85e649dec1b9e818b39a5d8c871e97afc13e9cd5e8fa8 AS dirs
+FROM --platform=$BUILDPLATFORM alpine:3.22@sha256:49340b346798875b5592e5d420241f2f9cfba5f47e62ebb1446a1b34734e898f AS dirs
 RUN mkdir /empty
 
 FROM gcr.io/distroless/static-debian12:latest@sha256:d75cdd72874d4790092fcb1b058493ecf6bb5bf2b2b897045b00ff01d91843f2

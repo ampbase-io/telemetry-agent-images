@@ -16,7 +16,7 @@ FROM ghcr.io/fluent/fluent-bit:5.1.3@sha256:c5542543523c9678398dd78d927c05e8425e
 # Writable directories for UID 10001, and the binary_path symlink. Runs on
 # the build platform: it only creates directories and a link, so it needs
 # no emulation for the other arch.
-FROM --platform=$BUILDPLATFORM alpine:3.22@sha256:5291449c3df73caf6ed85e649dec1b9e818b39a5d8c871e97afc13e9cd5e8fa8 AS dirs
+FROM --platform=$BUILDPLATFORM alpine:3.22@sha256:49340b346798875b5592e5d420241f2f9cfba5f47e62ebb1446a1b34734e898f AS dirs
 RUN mkdir /empty /links && ln -s /fluent-bit/bin/fluent-bit /links/fluent-bit
 
 # Fluent Bit is dynamically linked against glibc and a dozen libraries
