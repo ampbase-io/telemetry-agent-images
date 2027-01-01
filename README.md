@@ -266,9 +266,7 @@ verifier must compare `agent_type`, `version`, `os` and `arch` in
 `manifest.json` with what it was offered, and refuse on any difference. Without that, an older version or another agent's archive
 offered under this one's name passes. It must also check that the archive
 holds exactly the entries `files` lists, in that order, and that the first is
-the executable it expects. A tar reader stops at the end marker, so it must check
-too that only zero bytes follow the last entry, and nothing the gzip stream.
-`files` is under the signature, so a verifier needs
+the executable it expects. `files` is under the signature, so a verifier needs
 no list of which agents have a `NOTICE`.
 
 ```sh

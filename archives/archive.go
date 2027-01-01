@@ -91,25 +91,32 @@ func pack(w io.Writer, m manifest, entries ...entry) error {
 	// several hundred megabytes.
 	names := append([]string{manifestName}, m.Files...)
 	for i, f := range append([]entry{entryOf(head)}, entries...) {
-		mode := int64(0o644)
-		if i == 1 { // the executable
-			mode = 0o755
-		}
-		if err := tw.WriteHeader(&tar.Header{
-			Typeflag: tar.TypeReg,
-			Name:     names[i],
-			Mode:     mode,
-			Size:     f.size,
-			ModTime:  time.Unix(0, 0),
-			Format:   tar.FormatUSTAR,
-		}); err != nil {
-			return err
-		}
-		if _, err := io.Copy(tw, f.body); err != nil {
+		if err := writeEntry(tw, i, names[i], f); err != nil {
 			return err
 		}
 	}
 	return errors.Join(tw.Close(), gz.Close())
+}
+
+// writeEntry writes the archive's entry at index i: the manifest at 0, the
+// executable at 1.
+func writeEntry(tw *tar.Writer, i int, name string, f entry) error {
+	mode := int64(0o644)
+	if i == 1 {
+		mode = 0o755
+	}
+	if err := tw.WriteHeader(&tar.Header{
+		Typeflag: tar.TypeReg,
+		Name:     name,
+		Mode:     mode,
+		Size:     f.size,
+		ModTime:  time.Unix(0, 0),
+		Format:   tar.FormatUSTAR,
+	}); err != nil {
+		return err
+	}
+	_, err := io.Copy(tw, f.body)
+	return err
 }
 
 // contents is what an archive holds, by hash.
@@ -123,6 +130,11 @@ type contents struct {
 // read hashes an archive and its files. It refuses one that holds anything but
 // the manifest and then exactly want, in that order, or whose manifest lists
 // other files than it holds.
+//
+// A tar reader skips what it has no use for: metadata records, padding,
+// whatever follows the end marker. So read also writes the archive again from
+// what it parsed, and refuses one whose tar stream is not, byte for byte,
+// that. Nothing can then be in an archive that read did not see.
 func read(r io.Reader, want []string) (contents, error) {
 	c := contents{sha256: map[string]string{}}
 	sum := sha256.New()
@@ -135,8 +147,14 @@ func read(r io.Reader, want []string) (contents, error) {
 	if err != nil {
 		return c, fmt.Errorf("archive is damaged: %w", err)
 	}
+	if gz.Name != "" || gz.Comment != "" || len(gz.Extra) > 0 || !gz.ModTime.IsZero() {
+		return c, errors.New("archive's gzip header carries data")
+	}
 	gz.Multistream(false)
-	tr := tar.NewReader(gz)
+	got, rewritten := sha256.New(), sha256.New()
+	stream := io.TeeReader(gz, got)
+	tr := tar.NewReader(stream)
+	tw := tar.NewWriter(rewritten)
 	for i, name := range append([]string{manifestName}, want...) {
 		h, err := tr.Next()
 		if err != nil {
@@ -146,17 +164,15 @@ func read(r io.Reader, want []string) (contents, error) {
 			return c, fmt.Errorf("archive entry %d is %q, want the file %q", i, h.Name, name)
 		}
 		if name == manifestName {
-			head, err := io.ReadAll(io.LimitReader(tr, 1<<16))
-			if err != nil {
-				return c, fmt.Errorf("archive is damaged: %w", err)
-			}
-			if err := json.Unmarshal(head, &c.manifest); err != nil {
+			if err := json.NewDecoder(tr).Decode(&c.manifest); err != nil {
 				return c, fmt.Errorf("archive is damaged: %s: %w", manifestName, err)
 			}
-			// Exactly what pack writes: another field or a repeated one would
-			// be read differently by another parser.
-			if same, err := c.manifest.encode(); err != nil || !bytes.Equal(head, same) {
-				return c, fmt.Errorf("%s is not in the form this tool writes", manifestName)
+			head, err := c.manifest.encode()
+			if err != nil {
+				return c, err
+			}
+			if err := writeEntry(tw, i, name, entryOf(head)); err != nil {
+				return c, err
 			}
 			if !slices.Equal(c.manifest.Files, want) {
 				return c, fmt.Errorf("manifest lists %q, want %q", c.manifest.Files, want)
@@ -164,7 +180,7 @@ func read(r io.Reader, want []string) (contents, error) {
 			continue
 		}
 		file := sha256.New()
-		if _, err := io.Copy(file, tr); err != nil {
+		if err := writeEntry(tw, i, name, entry{h.Size, io.TeeReader(tr, file)}); err != nil {
 			return c, fmt.Errorf("archive is damaged: %w", err)
 		}
 		c.sha256[name] = hex.EncodeToString(file.Sum(nil))
@@ -175,14 +191,15 @@ func read(r io.Reader, want []string) (contents, error) {
 		return c, fmt.Errorf("archive is damaged: %w", err)
 	}
 	// Read on to the end of the file: the gzip trailer holds the checksum, and
-	// the archive's hash covers every byte. A tar reader stops at the end
-	// marker, so anything hidden after it is looked for here.
-	rest, err := io.ReadAll(io.LimitReader(gz, 1<<16))
-	if err != nil {
+	// both hashes cover every byte.
+	if _, err := io.Copy(io.Discard, stream); err != nil {
 		return c, fmt.Errorf("archive is damaged: %w", err)
 	}
-	if len(bytes.Trim(rest, "\x00")) > 0 || len(rest) == 1<<16 {
-		return c, errors.New("archive holds data after its last entry")
+	if err := tw.Close(); err != nil {
+		return c, err
+	}
+	if !bytes.Equal(got.Sum(nil), rewritten.Sum(nil)) {
+		return c, errors.New("archive is not, byte for byte, what this tool writes for its contents")
 	}
 	if n, err := io.Copy(io.Discard, raw); err != nil {
 		return c, err

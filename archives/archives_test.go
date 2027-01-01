@@ -11,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -126,26 +127,71 @@ func TestReadRefuses(t *testing.T) {
 	}
 	plain := gunzip(good)
 	hidden := gunzip(tarOf(licenseName))
-	if _, err := read(bytes.NewReader(rezip(append(bytes.Clone(plain), make([]byte, 1024)...))), testFiles); err != nil {
-		t.Errorf("zero padding after the last entry: %v", err)
+	end := len(plain) - 1024 // the end marker's two blocks
+	const notOurs = "not, byte for byte, what this tool writes"
+	// insert puts b between the last entry and the end marker.
+	insert := func(b []byte) []byte {
+		return rezip(slices.Concat(plain[:end], b, plain[end:]))
 	}
+	// metadata is the record a tar writer emits ahead of an entry whose name
+	// needs it, without the entry.
+	metadata := func(f tar.Format) []byte {
+		var b bytes.Buffer
+		tw := tar.NewWriter(&b)
+		if err := tw.WriteHeader(&tar.Header{Typeflag: tar.TypeReg, Name: strings.Repeat("n", 300), Format: f}); err != nil {
+			t.Fatal(err)
+		}
+		return b.Bytes()[:b.Len()-512]
+	}
+	// An otherwise good archive around another manifest entry.
+	withManifest := func(head []byte) []byte {
+		var b bytes.Buffer
+		tw := tar.NewWriter(&b)
+		for i, body := range [][]byte{head, testBinary(), testLicense, testNotice} {
+			if err := writeEntry(tw, i, append([]string{manifestName}, testFiles...)[i], entryOf(body)); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := tw.Close(); err != nil {
+			t.Fatal(err)
+		}
+		return rezip(b.Bytes())
+	}
+	head, err := testManifest.encode()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := read(bytes.NewReader(withManifest(head)), testFiles); err != nil {
+		t.Errorf("the unaltered manifest: %v", err)
+	}
+	var commented bytes.Buffer
+	cw := gzip.NewWriter(&commented)
+	cw.Comment = "hello"
+	_, _ = cw.Write(plain)
+	_ = cw.Close()
 	for name, tc := range map[string]struct {
 		archive []byte
 		want    string
 	}{
-		"a tar after the end":  {rezip(append(bytes.Clone(plain), hidden...)), "data after its last entry"},
-		"a second gzip member": {append(bytes.Clone(good), rezip(hidden)...), "data after its gzip stream"},
-		"bytes after the gzip": {append(bytes.Clone(good), 0), "data after its gzip stream"},
-		"a field added":        {rezip(bytes.Replace(plain, []byte(`"]}`+"\n"), []byte(`"],}`), 1)), "archive is damaged"},
-		"a manifest respelled": {rezip(bytes.Replace(plain, []byte(`"]}`+"\n"), []byte(`"] }`), 1)), "not in the form this tool writes"},
-		"one byte flipped":     {flipped, "archive is damaged"},
-		"truncated":            {good[:len(good)-4], "archive is damaged"},
-		"another executable":   {tarOf(manifestName, "vector"), `"vector", want the file "otelcol"`},
-		"no licence":           {tarOf(manifestName, "otelcol", noticeName), `"NOTICE", want the file "LICENSE"`},
-		"no notice":            {tarOf(manifestName, "otelcol", licenseName), "entry 3: EOF"},
-		"notice first":         {tarOf(manifestName, "otelcol", noticeName, licenseName), `"NOTICE", want the file "LICENSE"`},
-		"a fifth entry":        {tarOf(manifestName, "otelcol", licenseName, noticeName, "extra"), `extra entry "extra"`},
-		"no manifest in front": {tarOf("otelcol", manifestName), `want the file "manifest.json"`},
+		"a tar after the end":         {rezip(append(bytes.Clone(plain), hidden...)), notOurs},
+		"extra zero padding":          {rezip(append(bytes.Clone(plain), make([]byte, 512)...)), notOurs},
+		"a PAX record at the end":     {insert(metadata(tar.FormatPAX)), notOurs},
+		"a GNU long name at the end":  {insert(metadata(tar.FormatGNU)), notOurs},
+		"text after the manifest":     {withManifest(append(bytes.Clone(head), "not JSON"...)), notOurs},
+		"far more after the manifest": {withManifest(append(bytes.Clone(head), make([]byte, 1<<17)...)), notOurs},
+		"an unknown field":            {withManifest(bytes.Replace(head, []byte(`{`), []byte(`{"x":1,`), 1)), notOurs},
+		"another mode":                {tarOf(manifestName, "otelcol", licenseName, noticeName), notOurs},
+		"a gzip comment":              {commented.Bytes(), "gzip header carries data"},
+		"a second gzip member":        {append(bytes.Clone(good), rezip(hidden)...), "data after its gzip stream"},
+		"bytes after the gzip":        {append(bytes.Clone(good), 0), "data after its gzip stream"},
+		"one byte flipped":            {flipped, "archive is damaged"},
+		"truncated":                   {good[:len(good)-4], "archive is damaged"},
+		"another executable":          {tarOf(manifestName, "vector"), `"vector", want the file "otelcol"`},
+		"no licence":                  {tarOf(manifestName, "otelcol", noticeName), `"NOTICE", want the file "LICENSE"`},
+		"no notice":                   {tarOf(manifestName, "otelcol", licenseName), "entry 3: EOF"},
+		"notice first":                {tarOf(manifestName, "otelcol", noticeName, licenseName), `"NOTICE", want the file "LICENSE"`},
+		"a fifth entry":               {tarOf(manifestName, "otelcol", licenseName, noticeName, "extra"), `extra entry "extra"`},
+		"no manifest in front":        {tarOf("otelcol", manifestName), `want the file "manifest.json"`},
 	} {
 		if _, err := read(bytes.NewReader(tc.archive), testFiles); err == nil || !strings.Contains(err.Error(), tc.want) {
 			t.Errorf("%s: err = %v, want %q", name, err, tc.want)
