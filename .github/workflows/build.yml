@@ -355,16 +355,23 @@ jobs:
         with:
           name: unsigned-${{ matrix.image }}
           path: ${{ runner.temp }}/release
+      # A step of its own, so that no step of a commit that is not main's
+      # head is given the mirror's credentials.
+      - name: Stand down unless this is main's head
+        id: head
+        run: |
+          if scripts/is-main-head; then
+            echo "is_head=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "::notice::$(git rev-parse --short HEAD) is not main's head; not signing."
+          fi
       - name: Decide whether to sign
         id: gate
+        if: steps.head.outputs.is_head == 'true'
         env:
           ACCESS_KEY: ${{ secrets.TIGRIS_AGENT_ARCHIVES_ACCESS_KEY }}
           SECRET_KEY: ${{ secrets.TIGRIS_AGENT_ARCHIVES_SECRET_KEY }}
         run: |
-          if ! scripts/is-main-head; then
-            echo "::notice::$(git rev-parse --short HEAD) is not main's head; not signing."
-            exit 0
-          fi
           if [ -z "$ACCESS_KEY" ] || [ -z "$SECRET_KEY" ]; then
             echo "::warning::The mirror's credentials are not set. The signed archives are attached to this run and not uploaded."
             echo "to=run" >> "$GITHUB_OUTPUT"
