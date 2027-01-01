@@ -2,6 +2,7 @@ package main
 
 import (
 	"archive/tar"
+	"bufio"
 	"bytes"
 	"compress/gzip"
 	"crypto/sha256"
@@ -127,10 +128,14 @@ func read(r io.Reader, want []string) (contents, error) {
 	sum := sha256.New()
 	counted := &counter{w: sum}
 	tee := io.TeeReader(r, counted)
-	gz, err := gzip.NewReader(tee)
+	// A bufio.Reader is what gzip reads from directly, so it stops at the end
+	// of its one member and what follows is still here to be seen.
+	raw := bufio.NewReader(tee)
+	gz, err := gzip.NewReader(raw)
 	if err != nil {
 		return c, fmt.Errorf("archive is damaged: %w", err)
 	}
+	gz.Multistream(false)
 	tr := tar.NewReader(gz)
 	for i, name := range append([]string{manifestName}, want...) {
 		h, err := tr.Next()
@@ -141,8 +146,17 @@ func read(r io.Reader, want []string) (contents, error) {
 			return c, fmt.Errorf("archive entry %d is %q, want the file %q", i, h.Name, name)
 		}
 		if name == manifestName {
-			if err := json.NewDecoder(tr).Decode(&c.manifest); err != nil {
+			head, err := io.ReadAll(io.LimitReader(tr, 1<<16))
+			if err != nil {
+				return c, fmt.Errorf("archive is damaged: %w", err)
+			}
+			if err := json.Unmarshal(head, &c.manifest); err != nil {
 				return c, fmt.Errorf("archive is damaged: %s: %w", manifestName, err)
+			}
+			// Exactly what pack writes: another field or a repeated one would
+			// be read differently by another parser.
+			if same, err := c.manifest.encode(); err != nil || !bytes.Equal(head, same) {
+				return c, fmt.Errorf("%s is not in the form this tool writes", manifestName)
 			}
 			if !slices.Equal(c.manifest.Files, want) {
 				return c, fmt.Errorf("manifest lists %q, want %q", c.manifest.Files, want)
@@ -160,13 +174,20 @@ func read(r io.Reader, want []string) (contents, error) {
 	} else if err != io.EOF {
 		return c, fmt.Errorf("archive is damaged: %w", err)
 	}
-	// Read on to the end of the file: the gzip trailer holds the checksum,
-	// and the archive's hash covers every byte.
-	if _, err := io.Copy(io.Discard, gz); err != nil {
+	// Read on to the end of the file: the gzip trailer holds the checksum, and
+	// the archive's hash covers every byte. A tar reader stops at the end
+	// marker, so anything hidden after it is looked for here.
+	rest, err := io.ReadAll(io.LimitReader(gz, 1<<16))
+	if err != nil {
 		return c, fmt.Errorf("archive is damaged: %w", err)
 	}
-	if _, err := io.Copy(io.Discard, tee); err != nil {
+	if len(bytes.Trim(rest, "\x00")) > 0 || len(rest) == 1<<16 {
+		return c, errors.New("archive holds data after its last entry")
+	}
+	if n, err := io.Copy(io.Discard, raw); err != nil {
 		return c, err
+	} else if n > 0 {
+		return c, errors.New("archive holds data after its gzip stream")
 	}
 	c.archiveSHA256 = hex.EncodeToString(sum.Sum(nil))
 	c.archiveSize = counted.n
@@ -174,8 +195,8 @@ func read(r io.Reader, want []string) (contents, error) {
 }
 
 // readFor reads the archive at path and checks that its manifest names the
-// agent, version and platform it is filed under, and that
-// its licence and notice are the ones agents.json pins.
+// agent, version and platform it is filed under, and that its licence and
+// notice are the ones agents.json pins.
 func readFor(path string, a agent, version string, p platform) (contents, error) {
 	f, err := os.Open(path)
 	if err != nil {

@@ -106,10 +106,38 @@ func TestReadRefuses(t *testing.T) {
 		_, _ = tw.Close(), gz.Close()
 		return b.Bytes()
 	}
+	gunzip := func(b []byte) []byte {
+		gz, err := gzip.NewReader(bytes.NewReader(b))
+		if err != nil {
+			t.Fatal(err)
+		}
+		out, err := io.ReadAll(gz)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return out
+	}
+	rezip := func(b []byte) []byte {
+		var out bytes.Buffer
+		gz := gzip.NewWriter(&out)
+		_, _ = gz.Write(b)
+		_ = gz.Close()
+		return out.Bytes()
+	}
+	plain := gunzip(good)
+	hidden := gunzip(tarOf(licenseName))
+	if _, err := read(bytes.NewReader(rezip(append(bytes.Clone(plain), make([]byte, 1024)...))), testFiles); err != nil {
+		t.Errorf("zero padding after the last entry: %v", err)
+	}
 	for name, tc := range map[string]struct {
 		archive []byte
 		want    string
 	}{
+		"a tar after the end":  {rezip(append(bytes.Clone(plain), hidden...)), "data after its last entry"},
+		"a second gzip member": {append(bytes.Clone(good), rezip(hidden)...), "data after its gzip stream"},
+		"bytes after the gzip": {append(bytes.Clone(good), 0), "data after its gzip stream"},
+		"a field added":        {rezip(bytes.Replace(plain, []byte(`"]}`+"\n"), []byte(`"],}`), 1)), "archive is damaged"},
+		"a manifest respelled": {rezip(bytes.Replace(plain, []byte(`"]}`+"\n"), []byte(`"] }`), 1)), "not in the form this tool writes"},
 		"one byte flipped":     {flipped, "archive is damaged"},
 		"truncated":            {good[:len(good)-4], "archive is damaged"},
 		"another executable":   {tarOf(manifestName, "vector"), `"vector", want the file "otelcol"`},
