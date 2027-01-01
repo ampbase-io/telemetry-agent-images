@@ -104,8 +104,13 @@ Images rebuild and republish without anyone touching them:
   pin in the Dockerfile. It merges itself once the smoke test passes on
   amd64 and arm64. New agent versions wait three days first.
 - **Supervisor releases**: the Ampbase release workflow notifies this
-  repo. `supervisor-release.yml` waits for the supervisor image, commits
-  the new pin to `main`, and builds.
+  repo. `supervisor-release.yml` waits for the supervisor image, opens a
+  pull request that moves the pin, runs `build.yml` on it, merges it once
+  that passes, and builds `main`. Nobody has to approve anything, and no
+  one may push to `main` directly. If the tests fail it closes the pull
+  request and the run is red; Renovate, which tracks the same image, then
+  opens its own. It needs **Allow GitHub Actions to create and approve pull
+  requests** on, under Settings > Actions > General.
 
 ## Verifying an image
 

@@ -6,9 +6,10 @@ name: supervisor-release
 # That dispatch goes out when the release *binaries* are uploaded, at the
 # same moment ampbase-io/supervisor is told to build the supervisor image
 # this repo copies from, so the image usually does not exist yet. The bump
-# job waits for it, moves every Dockerfile's supervisor pin to the new tag
-# and digest, and commits that to main; build.yml is then called directly,
-# because a push made with GITHUB_TOKEN does not trigger workflows.
+# job waits for it, then moves every Dockerfile's supervisor pin to the new
+# tag and digest through a pull request that it opens, tests and merges
+# itself (scripts/bump-supervisor). build.yml is then called directly,
+# because a merge made with GITHUB_TOKEN does not trigger workflows.
 #
 # The commit is what keeps the repo the record of what was published: a
 # rebuild from an unbumped pin (the next Renovate merge, say) would
@@ -37,7 +38,9 @@ jobs:
   bump:
     runs-on: ubuntu-24.04
     permissions:
-      contents: write
+      contents: write # the branch and the merge
+      pull-requests: write
+      actions: write # starting build.yml on the branch
     outputs:
       sha: ${{ steps.commit.outputs.sha }}
     env:
@@ -81,31 +84,8 @@ jobs:
         id: commit
         env:
           DIGEST: ${{ steps.image.outputs.digest }}
-        run: |
-          # Forward only. A re-run of an old dispatch, or a manual run
-          # with an older version, would otherwise republish the <agent>
-          # tag with an older supervisor.
-          for current in $(sed -nE "s|^FROM ${SUPERVISOR}:(v[^@ ]+).* AS supervisor\$|\1|p" images/*/Dockerfile | sort -u); do
-            # A pinned pre-release counts as its release: v0.17.0 moves on from v0.17.0-rc.2.
-            if [ "$(printf '%s\n' "${current%%-*}" "$VERSION" | sort -V | tail -1)" != "$VERSION" ]; then
-              echo "error: $VERSION is older than the pinned $current" >&2
-              exit 1
-            fi
-          done
-          sed -i -E "s|^FROM ${SUPERVISOR}:[^ ]+ AS supervisor\$|FROM ${SUPERVISOR}:${VERSION}@${DIGEST} AS supervisor|" \
-            images/*/Dockerfile
-          if git diff --quiet; then
-            echo "Already on $VERSION; building main as it stands."
-            echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
-            exit 0
-          fi
-          git config user.name "github-actions[bot]"
-          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git commit -am "images: supervisor ${VERSION}"
-          # main may have moved while this job waited on the image.
-          git pull --rebase origin main
-          git push origin HEAD:main
-          echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+          GH_TOKEN: ${{ github.token }}
+        run: scripts/bump-supervisor
 
   build:
     needs: bump

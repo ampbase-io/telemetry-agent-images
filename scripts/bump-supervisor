@@ -1,0 +1,155 @@
+#!/usr/bin/env bash
+# Usage: VERSION=vX.Y.Z DIGEST=sha256:… scripts/bump-supervisor
+#
+# Moves every Dockerfile's supervisor pin to VERSION through a pull request
+# that nobody has to touch, and writes sha=<the commit to build> to
+# GITHUB_OUTPUT. Run by supervisor-release.yml in a checkout of main, with
+# GH_TOKEN and GITHUB_REPOSITORY set.
+#
+# main takes changes only through a pull request, and GITHUB_TOKEN starts
+# almost no workflows, which is GitHub's guard against runs that start runs:
+#
+# - The pull request's own build would wait for a person to approve it. So
+#   this starts build.yml on the branch with workflow_dispatch, which the
+#   token may always do. Its checks are on the same commit under the same
+#   names, and a required check does not look at which event ran it.
+# - Merging starts no push build. So the caller builds the commit printed
+#   here, as it did when this pushed to main itself.
+#
+# https://docs.github.com/en/actions/concepts/security/github_token
+# https://docs.github.com/en/repositories/configuring-branches-and-merges-in-your-repository/managing-rulesets/troubleshooting-rules
+set -euo pipefail
+shopt -s inherit_errexit
+
+: "${VERSION:?}" "${DIGEST:?}" "${GITHUB_REPOSITORY:?}" "${GITHUB_OUTPUT:?}"
+supervisor=ghcr.io/ampbase-io/supervisor
+# One fixed name, so that a run that dies leaves at most one branch, which
+# the next run takes over.
+branch="supervisor-release"
+poll="${POLL_SECONDS:-20}"
+repo="repos/$GITHUB_REPOSITORY"
+
+# Deleting the branch also closes its pull request when it was not merged. On
+# every exit, so that a branch some earlier run left goes too.
+# shellcheck disable=SC2329 # run by the trap
+cleanup() {
+  if git ls-remote --exit-code origin "refs/heads/$branch" >/dev/null; then
+    git push --quiet origin --delete "$branch" || echo "could not delete $branch" >&2
+  fi
+}
+trap cleanup EXIT
+
+# Commits the bump on top of main as it is now, and sets changed to whether
+# there was anything to commit. Not a return status: a function called in a
+# condition runs with errexit off, and a failed fetch would go unseen.
+changed=''
+commit_bump() {
+  local current
+  changed=false
+  git fetch --quiet origin main
+  git checkout --quiet -B "$branch" origin/main
+  # Forward only. A re-run of an old dispatch, or a manual run with an older
+  # version, would otherwise republish the <agent> tag with an older
+  # supervisor. Checked against main afresh on every attempt.
+  while read -r current; do
+    # A pinned pre-release counts as its release: v0.17.0 moves on from v0.17.0-rc.2.
+    if [ "$(printf '%s\n' "${current%%-*}" "$VERSION" | sort -V | tail -1)" != "$VERSION" ]; then
+      echo "error: $VERSION is older than the pinned $current" >&2
+      exit 1
+    fi
+  done < <(sed -nE "s|^FROM ${supervisor}:(v[^@ ]+).* AS supervisor\$|\1|p" images/*/Dockerfile | sort -u)
+  sed -i -E "s|^FROM ${supervisor}:[^ ]+ AS supervisor\$|FROM ${supervisor}:${VERSION}@${DIGEST} AS supervisor|" \
+    images/*/Dockerfile
+  if git diff --quiet; then
+    return
+  fi
+  git -c user.name='github-actions[bot]' \
+    -c user.email='41898282+github-actions[bot]@users.noreply.github.com' \
+    commit --quiet -am "images: supervisor ${VERSION}"
+  changed=true
+}
+
+# Prints the number of the branch's pull request, opening one if needed.
+pull_request() {
+  local number
+  number=$(gh api "$repo/pulls?state=open&base=main&head=${GITHUB_REPOSITORY%%/*}:$branch" --jq '.[0].number // empty')
+  if [ -n "$number" ]; then
+    gh api -X PATCH "$repo/pulls/$number" -f title="images: supervisor $VERSION" --jq .number
+    return
+  fi
+  gh api -X POST "$repo/pulls" -f title="images: supervisor $VERSION" \
+    -f head="$branch" -f base=main \
+    -f body="Opened by supervisor-release.yml, which merges it once its own run of build.yml on this commit passes." \
+    --jq .number && return
+  echo "error: no pull request. Settings > Actions > General must have 'Allow GitHub Actions to create and approve pull requests' on." >&2
+  return 1
+}
+
+# Runs build.yml on the branch and waits for it. Fails unless it succeeds.
+test_branch() {
+  local head="$1" run='' state=''
+  gh api -X POST "$repo/actions/workflows/build.yml/dispatches" -f ref="$branch"
+  for _ in $(seq 120); do
+    sleep "$poll"
+    # A lookup that fails is tried again on the next turn.
+    state=$(gh api "$repo/actions/workflows/build.yml/runs?event=workflow_dispatch&head_sha=$head" \
+      --jq '.workflow_runs[0] | select(.) | "\(.html_url) \(.status) \(.conclusion)"') || continue
+    if [ -n "$state" ] && [ -z "$run" ]; then
+      run="${state%% *}"
+      echo "testing ${head} in ${run}"
+    fi
+    case "$state" in
+      *' completed success') return 0 ;;
+      *' completed '*) echo "error: $state" >&2; return 1 ;;
+    esac
+  done
+  echo "error: build.yml on $head did not finish: ${state:-it never started}" >&2
+  return 1
+}
+
+# Prints the merge commit. A few tries, because a check that has just passed
+# can take a moment to count.
+merge() {
+  local number="$1" head="$2" sha
+  for _ in 1 2 3; do
+    if sha=$(gh api -X PUT "$repo/pulls/$number/merge" -f merge_method=squash -f sha="$head" \
+      -f commit_title="images: supervisor $VERSION" -f commit_message='' --jq .sha); then
+      echo "$sha"
+      return
+    fi
+    sleep "$poll"
+  done
+  return 1
+}
+
+# main can move while the tests run. Start again from the new one then, so
+# that what merges is what was tested, and also when the merge is refused,
+# which covers one whose answer was lost. GitHub does not check this itself
+# unless a rule requires branches to be up to date. main can still move
+# between the check and the merge; build.yml tests the merge commit before it
+# publishes from it.
+for attempt in 1 2 3 4 5; do
+  commit_bump
+  if [ "$changed" = false ]; then
+    echo "main is already on $VERSION; building it as it stands."
+    echo "sha=$(git rev-parse origin/main)" >> "$GITHUB_OUTPUT"
+    exit 0
+  fi
+  head=$(git rev-parse HEAD)
+  git push --quiet --force origin "HEAD:refs/heads/$branch"
+  number=$(pull_request)
+  test_branch "$head"
+  git fetch --quiet origin main
+  if [ "$(git rev-parse origin/main)" != "$(git rev-parse "$head^")" ]; then
+    echo "attempt $attempt: main moved during the tests"
+    continue
+  fi
+  if sha=$(merge "$number" "$head"); then
+    echo "merged #$number as $sha"
+    echo "sha=$sha" >> "$GITHUB_OUTPUT"
+    exit 0
+  fi
+  echo "attempt $attempt: #$number did not merge"
+done
+echo "error: the bump to $VERSION could not be merged" >&2
+exit 1
